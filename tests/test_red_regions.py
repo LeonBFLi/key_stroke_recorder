@@ -13,7 +13,8 @@ class RedRegionTests(unittest.TestCase):
         with patch.object(RedMonitorPanel, "_build_ui"), \
                 patch("app.tk._default_root", self.interpreter):
             self.panel = RedMonitorPanel(Mock(), on_presence_change=Mock(), on_stop=Mock(),
-                                         validate_start=Mock(), on_close_trigger=Mock(), on_before_close=Mock())
+                                         validate_start=Mock(return_value=(0, 0)), on_close_trigger=Mock(),
+                                         on_before_close=Mock())
         p = self.panel
         p._log = Mock()
         p._monitor_failed = Mock()
@@ -46,7 +47,7 @@ class RedRegionTests(unittest.TestCase):
         for button in p.region_actions:
             button.configure.assert_called_with(state="disabled")
 
-    def monitor(self, frames, delay=60):
+    def monitor(self, frames, delay=60, times=None):
         """Each frame maps area indices to widths of solid red rectangles, 2 pixels high."""
         p = self.panel
         p.running = True
@@ -68,7 +69,7 @@ class RedRegionTests(unittest.TestCase):
                 p.stop_event.set()
 
         with patch("app.ImageGrab.grab", side_effect=grab), patch.object(p.stop_event, "wait", side_effect=wait), \
-                patch("app.time.monotonic", side_effect=lambda: step):
+                patch("app.time.monotonic", side_effect=lambda: times[step] if times else step):
             p._monitor(self.regions, p._validated_settings(), p.stop_event)
         p._monitor_failed.assert_not_called()
 
@@ -89,6 +90,38 @@ class RedRegionTests(unittest.TestCase):
         self.panel.on_close_trigger.assert_called_once_with()
         self.panel.on_before_close.assert_called_once_with("red_dot_detection", self.regions[3])
         user32.PostMessageW.assert_called_once_with(123, 0x0010, 0, 0)
+
+    def test_third_confirmed_trigger_closes_before_starting_another_round(self):
+        p = self.panel
+        p.validate_start.return_value = (6, 3)
+        # Moving across regions and four missing frames are still the first trigger.
+        frames = [{0: 5}, {1: 5}] + [{}] * 4 + [{2: 5}] + [{}] * 5 + [{0: 5}] * 2 + [{}] * 5 + [{3: 5}] * 2
+        user32 = Mock()
+        user32.GetForegroundWindow.return_value = 123
+        with patch("ctypes.windll", Mock(user32=user32), create=True), patch("app.play_notification_sound"):
+            self.monitor(frames, times=list(range(len(frames) - 2)) + [360, 361])
+        self.assertEqual(p.on_presence_change.call_args_list, [call(True), call(False), call(True), call(False)])
+        p.on_close_trigger.assert_called_once_with()
+        p.on_before_close.assert_called_once_with("red_dot_detection", self.regions[3])
+        user32.PostMessageW.assert_called_once_with(123, 0x0010, 0, 0)
+        self.assertIn("6 分钟内触发 3 次", p.status.set.call_args.args[0])
+
+    def test_rolling_window_drops_only_expired_triggers(self):
+        p = self.panel
+        p.validate_start.return_value = (0.25, 3)
+        p._close_foreground_window = Mock()
+        # First detection at t=1 expires before t=18. The next three at
+        # t=11, 18, 25 fit in the same rolling 15-second window.
+        frames = [{0: 5}] * 2 + [{}] * 8 + ([{1: 5}] * 2 + [{}] * 5) * 2 + [{2: 5}] * 2
+        self.monitor(frames)
+        p._close_foreground_window.assert_called_once_with(
+            trigger_region=self.regions[2], reason="红点专属回放在 0.25 分钟内触发 3 次")
+        self.assertEqual(p.on_presence_change.call_args_list.count(call(True)), 3)
+
+    def test_disabled_limit_does_not_close_on_repeated_triggers(self):
+        self.monitor(([{0: 5}] * 2 + [{}] * 5) * 4)
+        self.panel.on_close_trigger.assert_not_called()
+        self.assertEqual(self.panel.on_presence_change.call_args_list.count(call(True)), 4)
 
     def test_zero_delay_closes_without_starting_a_macro(self):
         self.panel._close_foreground_window = Mock()

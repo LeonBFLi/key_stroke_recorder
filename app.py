@@ -34,6 +34,7 @@ MIN_AUTO_KEY_INTERVAL = 0.1
 MAX_AUTO_KEY_INTERVAL = 86400.0
 RED_DETECT_CONFIRMATIONS = 2
 RED_MISSING_CONFIRMATIONS = 5
+RED_RECORD_TAIL_MS = 2000
 HotkeyInput = keyboard.Key | keyboard.KeyCode | mouse.Button
 
 
@@ -526,7 +527,11 @@ class MacroApp:
         self.red_events: list[MacroEvent] = []
         self.red_file_path: Path | None = None
         self.red_enabled = tk.BooleanVar(value=False)
+        self.red_trigger_minutes = tk.StringVar(value="6")
+        self.red_trigger_count = tk.StringVar(value="3")
         self.recording_red = False
+        self.record_stop_timer: str | None = None
+        self.record_deadline: float | None = None
         self.red_playing = False
         self.red_present = False
         self.stop_red = threading.Event()
@@ -688,6 +693,15 @@ class MacroApp:
     def _build_red_controls(self, frame: ttk.LabelFrame) -> None:
         self.red_check = ttk.Checkbutton(frame, text="检测到红点时循环播放专属录制", variable=self.red_enabled)
         self.red_check.pack(anchor="w")
+        limit = ttk.Frame(frame)
+        limit.pack(anchor="w", pady=(2, 0))
+        ttk.Label(limit, text="专属回放在").pack(side="left")
+        self.trigger_minutes_entry = ttk.Entry(limit, width=5, textvariable=self.red_trigger_minutes)
+        self.trigger_minutes_entry.pack(side="left", padx=3)
+        ttk.Label(limit, text="分钟内触发").pack(side="left")
+        self.trigger_count_entry = ttk.Entry(limit, width=4, textvariable=self.red_trigger_count)
+        self.trigger_count_entry.pack(side="left", padx=3)
+        ttk.Label(limit, text="次时关闭窗口（0 次停用）").pack(side="left")
         ttk.Label(frame, text="暂停常规回放、连点和定时按键。红点消失后播完当前轮再继续原任务。",
                   foreground="#555", wraplength=440).pack(anchor="w")
         buttons = ttk.Frame(frame)
@@ -719,7 +733,10 @@ class MacroApp:
         for button in (self.play_button, self.combined_run_button):
             button.configure(state="normal" if self.events and not self.recording else "disabled")
         self.red_check.configure(state="disabled" if monitoring or busy else "normal")
-        self.red_record_button.configure(state="normal" if self.recording_red or (can_record and not monitoring)
+        for entry in (self.trigger_minutes_entry, self.trigger_count_entry):
+            entry.configure(state="disabled" if monitoring else "normal")
+        can_stop_red = self.recording_red and self.record_stop_timer is None
+        self.red_record_button.configure(state="normal" if can_stop_red or (can_record and not monitoring)
                                          else "disabled")
         self.red_open_button.configure(state="disabled" if monitoring or busy else "normal")
         self.red_save_button.configure(state="normal" if self.red_events and not self.recording else "disabled")
@@ -728,14 +745,31 @@ class MacroApp:
         self.red_preview_button.configure(text="停止试播" if previewing else "试播一次",
                                           state="normal" if previewing or can_preview else "disabled")
 
-    def _validate_red_start(self) -> None:
+    def _validate_red_start(self) -> tuple[float, int]:
+        """Snapshot the rolling trigger limit on Tk's thread when monitoring starts."""
         if self.red_playing or self.recording_red:
             raise ValueError("请先停止专属录制或试播。")
-        if self.red_enabled.get():
-            if self.recording:
-                raise ValueError("请先停止常规录制。")
-            if not self.red_events:
-                raise ValueError("请先录制或加载红点专属录制，或取消勾选专属回放。")
+        if not self.red_enabled.get():
+            return 0.0, 0
+        if self.recording:
+            raise ValueError("请先停止常规录制。")
+        if not self.red_events:
+            raise ValueError("请先录制或加载红点专属录制，或取消勾选专属回放。")
+        try:
+            count = int(self.red_trigger_count.get())
+            if count < 0:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("专属回放触发次数须为非负整数，填 0 停用次数限制。") from exc
+        if count == 0:
+            return 0.0, 0
+        try:
+            minutes = float(self.red_trigger_minutes.get())
+            if minutes <= 0 or not math.isfinite(minutes * 60):
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("专属回放的统计时长须为大于 0 的分钟数。") from exc
+        return minutes, count
 
     def _preview_red(self) -> None:
         if self.red_playing:
@@ -1046,7 +1080,15 @@ class MacroApp:
 
     def toggle_recording(self, red: bool = False) -> None:
         if self.recording:
-            self.stop_recording()
+            if not self.recording_red:
+                self.stop_recording()
+            elif self.record_stop_timer is None:
+                # Only the button requests a tail. F8 and shutdown call stop_recording directly.
+                with self.capture_lock:
+                    self.record_deadline = time.perf_counter() + RED_RECORD_TAIL_MS / 1000
+                self.record_stop_timer = self.root.after(RED_RECORD_TAIL_MS, self.stop_recording)
+                self.red_record_button.configure(state="disabled")
+                self.red_event_label.configure(text="继续录制最后 2 秒…按 F8 可立即停止")
             return
         if self.playing or self.red_playing or (self.red_monitor.running and (red or self.red_enabled.get())):
             return
@@ -1089,6 +1131,9 @@ class MacroApp:
             if not self.recording:
                 return
             now = time.perf_counter()
+            # A busy Tk loop can deliver the stop timer late.
+            if self.record_deadline is not None and now >= self.record_deadline:
+                return
             event.delay = now - self.last_event_at
             self.last_event_at = now
             events = self.red_events if self.recording_red else self.events
@@ -1097,7 +1142,8 @@ class MacroApp:
             count = len(events)
 
         def update_count():
-            if self.recording and (self.red_events if self.recording_red else self.events) is events:
+            if (self.recording and self.record_stop_timer is None
+                    and (self.red_events if self.recording_red else self.events) is events):
                 label.configure(text=f"已记录 {count} 个事件")
 
         self.post(update_count)
@@ -1107,8 +1153,12 @@ class MacroApp:
             if not self.recording:
                 return
             self.recording = False
+            self.record_deadline = None
             red = self.recording_red
             self.recording_red = False
+        if self.record_stop_timer is not None:
+            self.root.after_cancel(self.record_stop_timer)
+            self.record_stop_timer = None
         if self.record_listener:
             self.record_listener.stop()
             self.record_listener = None
@@ -1350,6 +1400,8 @@ class MacroApp:
                      "run_red_monitor": self.run_red_monitor,
                      "run_yellow_monitor": self.run_yellow_monitor,
                      "red_enabled": self.red_enabled,
+                     "red_trigger_minutes": self.red_trigger_minutes,
+                     "red_trigger_count": self.red_trigger_count,
                      "red_sound": self.red_monitor.sound_on_detection}
         variables.update({f"red_{key}": value for key, value in self.red_monitor.settings.items()})
         variables.update({f"yellow_{key}": getattr(self.yellow_monitor, key) for key in
@@ -1759,8 +1811,7 @@ class RedMonitorPanel:
             raise ValueError("检测间隔至少为 20 ms，且不能超过系统计时上限。")
         if not math.isfinite(values["close_delay"]) or values["close_delay"] < 0:
             raise ValueError("关闭等待时间必须是大于或等于 0 的有限秒数。")
-        if self.validate_start:
-            self.validate_start()
+        values["trigger_minutes"], values["trigger_count"] = self.validate_start() if self.validate_start else (0.0, 0)
         return values
 
     def start(self) -> bool:
@@ -1816,6 +1867,10 @@ class RedMonitorPanel:
         detected_at: float | None = None
         last_hit = None
         presence = RedPresenceFilter()
+        # One history per monitoring session. Count debounced rising edges,
+        # never individual regions, frames or repeats of the same macro.
+        triggers: deque[float] = deque()
+        minutes, limit = settings["trigger_minutes"], settings["trigger_count"]
         try:
             thresholds = tuple(int(settings[key]) for key in (
                 "red_threshold", "delta_threshold", "green_max", "blue_max", "min_saturation",
@@ -1837,6 +1892,15 @@ class RedMonitorPanel:
                 has_red, changed = presence.update(hit)
                 if has_red and changed:
                     detected_at = now
+                    if limit and settings["close_delay"] > 0:
+                        while triggers and now - triggers[0] > minutes * 60:
+                            triggers.popleft()
+                        triggers.append(now)
+                        if len(triggers) >= limit:
+                            post(self._close_foreground_window, trigger_region=last_hit,
+                                 reason=f"红点专属回放在 {minutes:g} 分钟内触发 {limit} 次")
+                            return
+                        post(self._log, f"最近 {minutes:g} 分钟内专属回放触发 {len(triggers)}/{limit} 次")
                     post(self._first_detected, red_count, settings["close_delay"] > 0)
                 elif not has_red and changed:
                     detected_at = None
@@ -1869,7 +1933,8 @@ class RedMonitorPanel:
         self._log("红点在倒计时结束前消失，已取消关闭窗口")
 
     def _close_foreground_window(self, screenshot_path: Path | None = None,
-                                 screenshot_error: Exception | None = None, *, trigger_region: Region | None = None) -> None:
+                                 screenshot_error: Exception | None = None, *, trigger_region: Region | None = None,
+                                 reason: str = "红点持续存在") -> None:
         if not self.running or self.stop_event.is_set():
             return
         # Keep the target fixed while stopping tasks and saving the evidence.
@@ -1901,8 +1966,8 @@ class RedMonitorPanel:
             if close_error is not None:
                 raise close_error
             ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
-            self.status.set("状态：红点持续存在，已发送关闭当前窗口指令")
-            self._log("红点倒计时结束后仍存在，已关闭当前窗口")
+            self.status.set(f"状态：{reason}，已发送关闭当前窗口指令")
+            self._log(f"{reason}，已发送关闭当前窗口指令")
         except Exception as exc:  # pragma: no cover - depends on the Windows desktop
             self._log(f"关闭当前窗口失败：{exc}")
 
@@ -1921,6 +1986,8 @@ class RedMonitorPanel:
 
 class YellowStabilityMonitorPanel:
     """Close the foreground window when a selected progress display stalls."""
+
+    MISSING_SECONDS = 3
 
     def __init__(self, parent: ttk.Frame, on_close_trigger=None, on_before_close=None,
                  on_state_change=None, post=None) -> None:
@@ -1957,7 +2024,7 @@ class YellowStabilityMonitorPanel:
             row, pair = 3 + index // 2, index % 2
             ttk.Label(self.parent, text=label).grid(row=row, column=pair * 2, sticky="w", pady=3)
             ttk.Entry(self.parent, textvariable=variable, width=7).grid(row=row, column=pair * 2 + 1, sticky="w")
-        ttk.Checkbutton(self.parent, text="已追踪的黄色进度条消失时立即关闭窗口",
+        ttk.Checkbutton(self.parent, text=f"已追踪的黄色进度条连续消失 {self.MISSING_SECONDS} 秒后关闭窗口",
                         variable=self.close_on_disappearance).grid(row=5, column=0, columnspan=4, sticky="w")
         buttons = ttk.Frame(self.parent)
         buttons.grid(row=6, column=0, columnspan=4, sticky="w", pady=5)
@@ -2002,11 +2069,11 @@ class YellowStabilityMonitorPanel:
             return False
         self.running = True
         self.active_region = self.region
-        self.stop_event.clear()
+        self.stop_event = threading.Event()
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
         self.status.set("状态：正在等待黄色进度画面")
-        threading.Thread(target=self._monitor, args=(self.region, settings), daemon=True).start()
+        threading.Thread(target=self._monitor, args=(self.region, settings, self.stop_event), daemon=True).start()
         getattr(self, "on_state_change", lambda: None)()
         return True
 
@@ -2020,39 +2087,59 @@ class YellowStabilityMonitorPanel:
         self.status.set("状态：已停止" if not silent else "状态：待机")
         getattr(self, "on_state_change", lambda: None)()
 
-    def _monitor(self, region: Region, settings: tuple[float, int, int, float, bool]) -> None:
+    def _monitor(self, region: Region, settings: tuple[float, int, int, float, bool],
+                 stop_event: threading.Event | None = None) -> None:
+        if stop_event is None:
+            stop_event = self.stop_event
+
+        def post(callback, *args, **kwargs):
+            def dispatch():
+                if self.stop_event is stop_event and not stop_event.is_set():
+                    callback(*args, **kwargs)
+            self.post(dispatch)
+
         stall_seconds, interval, min_yellow, tolerance, close_on_disappearance = settings
         previous: bytes | None = None
         unchanged_since: float | None = None
+        missing_since: float | None = None
         tracking = False
         try:
-            while not self.stop_event.is_set():
+            while not stop_event.is_set():
                 image = ImageGrab.grab(bbox=(region.left, region.top, region.right, region.bottom))
                 signature, yellow_count = visual_signature(image)
                 now = time.monotonic()
-                unchanged = previous is not None and signature_difference(previous, signature) <= tolerance / 100
+                wait = interval / 1000
                 if yellow_count < min_yellow:
-                    if tracking and close_on_disappearance:
-                        self.post(lambda: self._close_foreground_window(disappeared=True))
-                        return
+                    # After recovery even an identical signature starts a fresh stall timer.
+                    previous = None
                     unchanged_since = None
-                    self.post(lambda: self.status.set("状态：区域内未检测到足够的黄色进度条"))
-                elif not unchanged:
-                    unchanged_since = now
-                    self.post(lambda: self.status.set("状态：检测到进度或数字变化，重新计时"))
-                elif unchanged_since is not None:
-                    elapsed = now - unchanged_since
-                    if elapsed >= stall_seconds:
-                        self.post(self._close_foreground_window)
-                        return
-                    remaining = stall_seconds - elapsed
-                    self.post(lambda seconds=remaining: self.status.set(
-                        f"状态：画面未变化，{seconds:.1f} 秒后关闭当前窗口"))
-                previous = signature
-                tracking = tracking or yellow_count >= min_yellow
-                self.stop_event.wait(interval / 1000)
+                    if tracking and close_on_disappearance:
+                        if missing_since is None:
+                            missing_since = now
+                        remaining = self.MISSING_SECONDS - (now - missing_since)
+                        if remaining <= 0:
+                            post(self._close_foreground_window, disappeared=True)
+                            return
+                        wait = min(wait, remaining)
+                        post(self.status.set, f"状态：黄色进度条消失，若未恢复将在 {remaining:.1f} 秒后关闭当前窗口")
+                    else:
+                        post(self.status.set, "状态：区域内未检测到足够的黄色进度条")
+                else:
+                    tracking = True
+                    missing_since = None
+                    if previous is None or signature_difference(previous, signature) > tolerance / 100:
+                        unchanged_since = now
+                        post(self.status.set, "状态：检测到进度或数字变化，重新计时")
+                    elif unchanged_since is not None:
+                        remaining = stall_seconds - (now - unchanged_since)
+                        if remaining <= 0:
+                            post(self._close_foreground_window)
+                            return
+                        post(self.status.set, f"状态：画面未变化，{remaining:.1f} 秒后关闭当前窗口")
+                    previous = signature
+                stop_event.wait(wait)
         except Exception as exc:
-            self.post(lambda error=exc: self._failed(error))
+            post(self._failed, exc)
 
     def _close_foreground_window(self, disappeared: bool = False) -> None:
         if not self.running or self.stop_event.is_set():
@@ -2082,7 +2169,7 @@ class YellowStabilityMonitorPanel:
             if close_error is not None:
                 raise close_error
             ctypes.windll.user32.PostMessageW(hwnd, 0x0010, 0, 0)
-            self.status.set(("状态：已追踪的黄色进度条消失，已发送关闭指令" if disappeared
+            self.status.set((f"状态：黄色进度条连续消失 {self.MISSING_SECONDS} 秒，已发送关闭指令" if disappeared
                              else "状态：黄色进度条和数字长时间未变化，已发送关闭指令") + screenshot_result)
         except Exception as exc:  # pragma: no cover - depends on the Windows desktop
             self.status.set(f"状态：关闭当前窗口失败：{exc}{screenshot_result}")
