@@ -48,36 +48,58 @@ class MonitorActionTests(unittest.TestCase):
         panel.on_state_change = Mock()
         return panel
 
-    def test_yellow_disappearance_only_closes_after_tracking_when_enabled(self):
-        for enabled, counts, expected in ((True, [0, 12, 0], True),
-                                          (True, [0, 0, 0], False),
-                                          (False, [0, 12, 0], False)):
-            with self.subTest(enabled=enabled, counts=counts):
-                panel = self.make_panel(YellowStabilityMonitorPanel)
-                frames = iter(counts)
-                panel._close_foreground_window = Mock()
-                panel._failed = Mock()
-                panel.post = lambda callback: callback()
+    def run_yellow_monitor(self, samples, *, enabled=True, stall=999, post=None):
+        panel = self.make_panel(YellowStabilityMonitorPanel)
+        panel._close_foreground_window = Mock()
+        panel._failed = Mock()
+        panel.post = post or (lambda callback: callback())
+        times, counts = zip(*samples)
+        frames = [(b"frame", count) for count in counts]
+        with patch("app.ImageGrab.grab"), patch("app.visual_signature", side_effect=frames) as signature, \
+                patch("app.time.monotonic", side_effect=times), patch.object(panel.stop_event, "wait") as wait:
+            def next_frame(_seconds):
+                if signature.call_count == len(samples):
+                    panel.stop_event.set()
 
-                def signature(_image):
-                    return b"frame", next(frames)
+            wait.side_effect = next_frame
+            panel._monitor(panel.region, (stall, 50, 8, 1.0, enabled), panel.stop_event)
+        panel._failed.assert_not_called()
+        self.assertEqual(signature.call_count, len(samples))
+        return panel
 
-                waits = 0
+    def test_yellow_disappearance_requires_three_seconds_after_tracking_when_enabled(self):
+        samples = [(0, 0), (1, 12), (2, 7), (4.999, 0)]
+        self.run_yellow_monitor(samples)._close_foreground_window.assert_not_called()
+        self.run_yellow_monitor([(0, 0), (5, 0)])._close_foreground_window.assert_not_called()
+        self.run_yellow_monitor(samples + [(8, 0)], enabled=False)._close_foreground_window.assert_not_called()
+        panel = self.run_yellow_monitor(samples + [(5, 0)])
+        panel._close_foreground_window.assert_called_once_with(disappeared=True)
 
-                def wait(_seconds):
-                    nonlocal waits
-                    waits += 1
-                    if waits >= len(counts):
-                        panel.stop_event.set()
+    def test_yellow_recovery_resets_disappearance_and_restarts_stall_detection(self):
+        samples = [(0, 12), (1, 0), (3.95, 8)]
+        panel = self.run_yellow_monitor(samples + [(4, 0), (6.9, 0), (7, 0)])
+        panel._close_foreground_window.assert_called_once_with(disappeared=True)
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                panel = self.run_yellow_monitor(samples + [(4, 12), (5.95, 12)], enabled=enabled, stall=2)
+                panel._close_foreground_window.assert_called_once_with()
 
-                with patch("app.ImageGrab.grab"), patch("app.visual_signature", side_effect=signature), \
-                        patch.object(panel.stop_event, "wait", side_effect=wait):
-                    panel._monitor(Region(0, 0, 10, 10), (999, 50, 8, 1.0, enabled))
-                panel._failed.assert_not_called()
-                if expected:
-                    panel._close_foreground_window.assert_called_once_with(disappeared=True)
-                else:
-                    panel._close_foreground_window.assert_not_called()
+    def test_yellow_restart_discards_pending_close_and_status_updates(self):
+        pending = []
+        panel = self.run_yellow_monitor([(0, 10), (1, 0), (4, 0)], post=pending.append)
+        self.assertTrue(pending)
+        old_event = panel.stop_event
+        panel.stop()
+        panel._settings = Mock(return_value=(999, 50, 8, 1.0, True))
+        with patch("app.threading.Thread"):
+            self.assertTrue(panel.start())
+        self.assertIsNot(panel.stop_event, old_event)
+        self.assertTrue(old_event.is_set())
+        panel.status.set.reset_mock()
+        for callback in pending:
+            callback()
+        panel.status.set.assert_not_called()
+        panel._close_foreground_window.assert_not_called()
 
     def test_red_detection_sound_can_be_disabled(self):
         panel = self.make_panel(RedMonitorPanel)
@@ -235,6 +257,8 @@ class ConfigurationTests(unittest.TestCase):
         app.loop_mode = tk.StringVar(interpreter, "forever")
         app.count_var = tk.StringVar(interpreter, "27")
         app.red_enabled = tk.BooleanVar(interpreter, False)
+        app.red_trigger_minutes = tk.StringVar(interpreter, "6")
+        app.red_trigger_count = tk.StringVar(interpreter, "3")
         app.red_file_path = None
         app.red_events = []
         app.red_path_label = Mock()
@@ -288,6 +312,8 @@ class ConfigurationTests(unittest.TestCase):
             save_events(red_recording, red_events)
             original.red_file_path = red_recording
             original.red_enabled.set(True)
+            original.red_trigger_minutes.set("2.5")
+            original.red_trigger_count.set("4")
             expected = original._configuration()
             path = Path(folder) / "settings.json"
             save_configuration(path, expected)
@@ -341,6 +367,8 @@ class ConfigurationTests(unittest.TestCase):
         previous.pop("red_regions")
         previous.pop("red_file_path")
         previous["variables"].pop("red_enabled")
+        previous["variables"].pop("red_trigger_minutes")
+        previous["variables"].pop("red_trigger_count")
         previous.pop("screenshot_region", None)
         previous.pop("screenshot_directory", None)
         previous["variables"].pop("run_red_monitor", None)
@@ -358,6 +386,8 @@ class ConfigurationTests(unittest.TestCase):
             restored.screenshot_panel.set_directory.assert_not_called()
             self.assertTrue(restored.run_red_monitor.get())
             self.assertFalse(restored.red_enabled.get())
+            self.assertEqual(restored.red_trigger_minutes.get(), "6")
+            self.assertEqual(restored.red_trigger_count.get(), "3")
             self.assertEqual(restored.red_events, [])
             self.assertFalse(restored.run_yellow_monitor.get())
 

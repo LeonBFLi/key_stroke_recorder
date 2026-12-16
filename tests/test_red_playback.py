@@ -24,6 +24,9 @@ class RedPlaybackTests(unittest.TestCase):
         app.capturing_auto_key = None
         app.auto_key_slots = []
         app.capture_lock = threading.Lock()
+        app.record_stop_timer = app.record_deadline = None
+        app.red_trigger_minutes = Mock(get=Mock(return_value="6"))
+        app.red_trigger_count = Mock(get=Mock(return_value="3"))
         app.red_enabled = Mock()
         app.red_enabled.get.return_value = True
         app.red_monitor = Mock(running=True)
@@ -201,6 +204,61 @@ class RedPlaybackTests(unittest.TestCase):
         app._red_worker()
         self.assertEqual(self.sent, [(1, "+", "x"), (2, "-", "x")])
         self.assertFalse(app.red_playing)
+
+    def test_trigger_limits_require_positive_minutes_and_whole_counts_only_when_enabled(self):
+        app = self.app
+        self.assertEqual(app._validate_red_start(), (6.0, 3))
+        for minutes, count in (("0", "2"), ("-1", "1"), ("nan", "1"), ("inf", "1"),
+                               ("1", "-2"), ("1", "2.5"), ("", "1"), ("1", "")):
+            with self.subTest(minutes=minutes, count=count):
+                app.red_trigger_minutes.get.return_value = minutes
+                app.red_trigger_count.get.return_value = count
+                with self.assertRaises(ValueError):
+                    app._validate_red_start()
+        app.red_enabled.get.return_value = False
+        self.assertEqual(app._validate_red_start(), (0, 0))
+        app.red_enabled.get.return_value = True
+        app.red_trigger_count.get.return_value = "0"
+        app.red_trigger_minutes.get.return_value = ""
+        self.assertEqual(app._validate_red_start(), (0, 0))
+
+    def test_red_stop_button_records_two_more_seconds_even_if_timer_runs_late(self):
+        app = self.app
+        app.red_monitor.running = False
+        app.red_record_button, app.red_path_label, app.progress = Mock(), Mock(), Mock()
+        with patch("app.keyboard.Listener"), patch("app.mouse.Listener"):
+            app.toggle_recording(red=True)
+            self.advance(1)
+            app.toggle_recording(red=True)
+            self.assertTrue(app.recording and app.recording_red)
+            self.advance(0.5)
+            app._capture("press", keyboard.KeyCode.from_char("x"))
+            app.toggle_recording(red=True)
+            self.advance(1.25)
+            app._capture_mouse_move(25, 45)
+            self.advance(0.5)
+            app._capture_mouse_move(70, 80)
+            app.root.after.assert_called_once_with(2000, app.stop_recording)
+            app.root.after.call_args.args[1]()
+        self.assertFalse(app.recording or app.recording_red)
+        self.assertIsNone(app.record_stop_timer)
+        self.assertEqual(app.red_events, [key(1.5, "press", "x"), MouseEvent(1.25, "move", 25, 45)])
+
+    def test_f8_cancels_recording_tail_and_normal_stop_is_immediate(self):
+        app = self.app
+        app.red_monitor.running = False
+        app.red_record_button, app.red_path_label, app.progress = Mock(), Mock(), Mock()
+        app.record_button, app.path_label, app.event_label = Mock(), Mock(), Mock()
+        with patch("app.keyboard.Listener"), patch("app.mouse.Listener"):
+            app.toggle_recording(red=True)
+            app.toggle_recording(red=True)
+            app._global_key_press(keyboard.Key.f8)
+            app.root.after_cancel.assert_called_once_with(app.root.after.return_value)
+            self.assertFalse(app.recording or app.recording_red)
+            app.toggle_recording()
+            app.toggle_recording()
+        self.assertFalse(app.recording)
+        self.assertEqual(app.root.after.call_count, 1)
 
     def test_record_save_reload_do_not_replace_the_normal_macro(self):
         app = self.app
