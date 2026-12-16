@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from pynput import keyboard, mouse
-from app import (KeyEvent, MacroApp, MouseEvent, Region, RedMonitorPanel, YellowStabilityMonitorPanel, RedPresenceFilter, save_configuration, count_red_blob_pixels, decode_key, encode_key, format_hotkey,
+from app import (PlaybackClock, KeyEvent, MacroApp, MouseEvent, Region, RedMonitorPanel, YellowStabilityMonitorPanel, RedPresenceFilter, save_configuration, count_red_blob_pixels, decode_key, encode_key, format_hotkey,
                  load_events, parse_click_rate, parse_hotkey, save_events, save_red_detection_screenshot,
                  signature_difference, visual_signature)
 
@@ -57,7 +57,7 @@ class MonitorActionTests(unittest.TestCase):
                 frames = iter(counts)
                 panel._close_foreground_window = Mock()
                 panel._failed = Mock()
-                panel.root.after.side_effect = lambda _delay, callback: callback()
+                panel.post = lambda callback: callback()
 
                 def signature(_image):
                     return b"frame", next(frames)
@@ -95,6 +95,10 @@ class MonitorActionTests(unittest.TestCase):
                                            (YellowStabilityMonitorPanel, True)):
             with self.subTest(trigger=trigger_class.__name__, disappeared=disappeared):
                 app = MacroApp.__new__(MacroApp)
+                app.clock = PlaybackClock()
+                app.normal_output = app.red_output = None
+                app.red_playing = True
+                app.stop_red = threading.Event()
                 app.recording = app.playing = app.clicking = True
                 app.stop_recording = Mock()
                 app.stop_playback = threading.Event()
@@ -110,6 +114,7 @@ class MonitorActionTests(unittest.TestCase):
 
                 def assert_stopped(*_args):
                     app.stop_recording.assert_called_once()
+                    self.assertTrue(app.stop_red.is_set())
                     self.assertTrue(app.stop_playback.is_set())
                     self.assertTrue(app.stop_clicking.is_set())
                     self.assertTrue(auto_stop.is_set())
@@ -229,6 +234,11 @@ class ConfigurationTests(unittest.TestCase):
         app.root.geometry.return_value = "820x620+20+30"
         app.loop_mode = tk.StringVar(interpreter, "forever")
         app.count_var = tk.StringVar(interpreter, "27")
+        app.red_enabled = tk.BooleanVar(interpreter, False)
+        app.red_file_path = None
+        app.red_events = []
+        app.red_path_label = Mock()
+        app.red_event_label = Mock()
         app.run_red_monitor = tk.BooleanVar(interpreter, True)
         app.run_yellow_monitor = tk.BooleanVar(interpreter, False)
         app.click_rate_var = tk.StringVar(interpreter, "18.5")
@@ -239,6 +249,7 @@ class ConfigurationTests(unittest.TestCase):
                                "interval_var": tk.StringVar(interpreter, str(index + 1)),
                                "running": False} for index in range(5)]
         app.red_monitor = Mock(region=Region(1, 2, 30, 40))
+        app.red_monitor.regions = [app.red_monitor.region]
         app.red_monitor.sound_on_detection = tk.BooleanVar(interpreter, False)
         app.red_monitor.settings = {"red_threshold": tk.IntVar(interpreter, 190),
                                     "close_delay": tk.DoubleVar(interpreter, 12.5)}
@@ -272,6 +283,11 @@ class ConfigurationTests(unittest.TestCase):
             events = [KeyEvent(0.1, "press", "char", "a")]
             save_events(recording, events)
             original.file_path = recording
+            red_recording = Path(folder) / "red.ksr.json"
+            red_events = [MouseEvent(0.5, "move", 83, 48)]
+            save_events(red_recording, red_events)
+            original.red_file_path = red_recording
+            original.red_enabled.set(True)
             expected = original._configuration()
             path = Path(folder) / "settings.json"
             save_configuration(path, expected)
@@ -299,12 +315,32 @@ class ConfigurationTests(unittest.TestCase):
             restored.feature_tabs.select.assert_called_once_with(1)
             self.assertEqual(restored.file_path, recording)
             self.assertEqual(restored.events, events)
+            self.assertEqual(restored.red_events, red_events)
+            self.assertEqual(restored.red_file_path, red_recording)
+            self.assertTrue(restored.red_enabled.get())
             self.assertFalse(restored.playing or restored.clicking or restored.recording)
             self.assertTrue(all(not slot["running"] for slot in restored.auto_key_slots))
+
+    def test_configuration_restores_multiple_red_regions_in_order(self):
+        original = self.make_app()
+        original.red_monitor.regions.extend([Region(81, 50, 125, 81), Region(201, 60, 253, 80)])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "settings.json"
+            save_configuration(path, original._configuration())
+            restored = self.make_app()
+            with patch("app.configuration_path", return_value=path), patch("app.fit_window_geometry"), \
+                    patch("app.messagebox.showwarning") as warning:
+                restored._restore_configuration()
+            warning.assert_not_called()
+            selected = restored.red_monitor._region_selected.call_args_list
+            self.assertEqual([args.args[0] for args in selected], original.red_monitor.regions)
 
     def test_old_configuration_keeps_screenshot_and_combined_defaults(self):
         original = self.make_app()
         previous = original._configuration()
+        previous.pop("red_regions")
+        previous.pop("red_file_path")
+        previous["variables"].pop("red_enabled")
         previous.pop("screenshot_region", None)
         previous.pop("screenshot_directory", None)
         previous["variables"].pop("run_red_monitor", None)
@@ -317,9 +353,12 @@ class ConfigurationTests(unittest.TestCase):
                     patch("app.fit_window_geometry"), patch("app.messagebox.showwarning") as warning:
                 restored._restore_configuration()
             warning.assert_not_called()
+            restored.red_monitor._region_selected.assert_called_once_with(original.red_monitor.region)
             restored.screenshot_panel._region_selected.assert_not_called()
             restored.screenshot_panel.set_directory.assert_not_called()
             self.assertTrue(restored.run_red_monitor.get())
+            self.assertFalse(restored.red_enabled.get())
+            self.assertEqual(restored.red_events, [])
             self.assertFalse(restored.run_yellow_monitor.get())
 
     def test_missing_and_corrupt_configuration_do_not_prevent_startup(self):
@@ -376,31 +415,35 @@ class StorageTests(unittest.TestCase):
     def test_f8_starts_playback_instead_of_recording_when_idle(self):
         app = MacroApp.__new__(MacroApp)
         app.capturing_hotkey = False
+        app.f8_down = app.red_playing = app.recording_red = False
+        app.capturing_auto_key = None
+        app.auto_key_slots = []
         app.recording = app.playing = app.clicking = False
         app.red_monitor = Mock(running=False)
         app.yellow_monitor = Mock(running=False)
-        app.root = Mock()
         app.toggle_playback = Mock()
+        app.post = Mock()
         app.toggle_recording = Mock()
 
         app._global_key_press(keyboard.Key.f8)
 
-        app.root.after.assert_called_once_with(0, app.toggle_playback)
+        app.post.assert_called_once_with(app.toggle_playback)
         app.toggle_recording.assert_not_called()
 
     def test_f8_still_stops_active_tasks(self):
         app = MacroApp.__new__(MacroApp)
         app.capturing_hotkey = False
+        app.f8_down = app.red_playing = app.recording_red = False
         app.recording = True
         app.playing = app.clicking = False
         app.red_monitor = Mock(running=False)
         app.yellow_monitor = Mock(running=False)
-        app.root = Mock()
+        app.post = Mock()
         app.stop_all = Mock()
 
         app._global_key_press(keyboard.Key.f8)
 
-        app.root.after.assert_called_once_with(0, app.stop_all)
+        app.post.assert_called_once_with(app.stop_all)
 
     def test_key_round_trip(self):
         for key in (keyboard.Key.enter, keyboard.KeyCode.from_char("中"), keyboard.KeyCode.from_vk(65)):

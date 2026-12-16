@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+import math
 import os
+import queue
 import re
 import sys
 import threading
@@ -135,6 +137,8 @@ def save_events(path: Path, events: list[MacroEvent]) -> None:
 
 def load_events(path: Path) -> list[MacroEvent]:
     payload = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("不是受支持的键盘鼠标录制文件")
     version = payload.get("version")
     if version not in {1, FILE_VERSION} or not isinstance(payload.get("events"), list):
         raise ValueError("不是受支持的键盘鼠标录制文件")
@@ -151,7 +155,7 @@ def load_events(path: Path) -> list[MacroEvent]:
         else:
             raise ValueError("录制文件中包含未知设备事件")
     for item in events:
-        if item.delay < 0:
+        if not math.isfinite(item.delay) or item.delay < 0:
             raise ValueError("录制文件中包含无效事件")
         if isinstance(item, KeyEvent):
             if item.action not in {"press", "release"}:
@@ -381,9 +385,132 @@ class ScrollableFrame(ttk.Frame):
             self.canvas.yview_scroll(direction * 3, "units")
 
 
+def ui_dispatcher(root: tk.Misc):
+    """Only the Tk thread may enter Tcl, including to call after() itself."""
+    pending = queue.SimpleQueue()
+
+    def drain() -> None:
+        root.after(8, drain)
+        # Bound each batch so high-frequency mouse events can't starve Tk.
+        for _ in range(128):
+            try:
+                callback = pending.get_nowait()
+            except queue.Empty:
+                break
+            callback()
+
+    root.after(8, drain)
+    return pending.put
+
+
+class PlaybackClock:
+    """Schedule normal tasks in elapsed *active* time, red macros in real time."""
+
+    def __init__(self) -> None:
+        # The deadline check and a single input event are atomic with respect to
+        # pause/stop. Never hold this lock while waiting for the Tk thread.
+        self.changed = threading.Condition()
+        self.paused_at: float | None = None
+        self.paused_total = 0.0
+
+    def now(self) -> float:
+        with self.changed:
+            now = self.paused_at if self.paused_at is not None else time.perf_counter()
+            return now - self.paused_total
+
+    def pause(self) -> None:
+        with self.changed:
+            if self.paused_at is None:
+                self.paused_at = time.perf_counter()
+                self.changed.notify_all()
+
+    def resume(self) -> None:
+        with self.changed:
+            if self.paused_at is not None:
+                self.paused_total += time.perf_counter() - self.paused_at
+                self.paused_at = None
+                self.changed.notify_all()
+
+    def cancel(self, stop: threading.Event) -> None:
+        with self.changed:
+            stop.set()
+            self.changed.notify_all()
+
+    def run_at(self, deadline: float, stop: threading.Event, action, *, red: bool = False) -> bool:
+        with self.changed:
+            while not stop.is_set():
+                if not red and self.paused_at is not None:
+                    self.changed.wait()
+                    continue
+                remaining = deadline - (time.perf_counter() if red else self.now())
+                if remaining <= 0:
+                    action()
+                    return True
+                self.changed.wait(remaining)
+            return False
+
+
+class MacroOutput:
+    """Track inputs owned by one macro, including across a red-dot interruption."""
+
+    def __init__(self) -> None:
+        self.keyboard = keyboard.Controller()
+        self.mouse = mouse.Controller()
+        self.held: dict[HotkeyInput, None] = {}
+        self.suspended: tuple[HotkeyInput, ...] = ()
+
+    def _controller(self, key: HotkeyInput):
+        return self.mouse if isinstance(key, mouse.Button) else self.keyboard
+
+    def send(self, event: MacroEvent) -> None:
+        if isinstance(event, MouseEvent):
+            self.mouse.position = (event.x, event.y)
+            if event.action == "move":
+                return
+            key = mouse.Button[event.button]
+        else:
+            key = decode_key(event)
+        if event.action == "press":
+            self._controller(key).press(key)
+            self.held[key] = None
+        else:
+            self._controller(key).release(key)
+            self.held.pop(key, None)
+
+    def release_all(self) -> None:
+        for key in reversed(tuple(self.held)):
+            try:
+                self._controller(key).release(key)
+            except Exception:
+                continue  # Try the other held inputs even if one release fails.
+            del self.held[key]
+
+    def suspend(self) -> None:
+        self.suspended = tuple(self.held)
+        self.release_all()
+        if self.held:
+            raise RuntimeError("无法释放常规回放中按住的键或鼠标按钮。")
+
+    def restore(self) -> None:
+        for key in self.suspended:
+            self._controller(key).press(key)
+            self.held[key] = None
+        self.suspended = ()
+
+    def play_round(self, events: list[MacroEvent], clock: PlaybackClock, stop: threading.Event,
+                   *, red: bool = False) -> bool:
+        deadline = time.perf_counter() if red else clock.now()
+        for event in events:
+            deadline += event.delay
+            if not clock.run_at(deadline, stop, lambda: self.send(event), red=red):
+                return False
+        return True
+
+
 class MacroApp:
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
+        self.post = ui_dispatcher(root)
         self.events: list[MacroEvent] = []
         self.file_path: Path | None = None
         self.recording = False
@@ -392,12 +519,24 @@ class MacroApp:
         self.mouse_record_listener: mouse.Listener | None = None
         self.last_event_at = 0.0
         self.capture_lock = threading.Lock()
+        self.clock = PlaybackClock()
+        self.normal_output: MacroOutput | None = None
+        self.red_output: MacroOutput | None = None
+        self.resume_position: tuple[int, int] | None = None
+        self.red_events: list[MacroEvent] = []
+        self.red_file_path: Path | None = None
+        self.red_enabled = tk.BooleanVar(value=False)
+        self.recording_red = False
+        self.red_playing = False
+        self.red_present = False
+        self.stop_red = threading.Event()
         self.stop_playback = threading.Event()
         self.clicking = False
         self.stop_clicking = threading.Event()
         self.click_hotkey: frozenset[HotkeyInput] = frozenset({keyboard.Key.f6})
         self.hotkey_pressed: set[HotkeyInput] = set()
         self.hotkey_armed = True
+        self.f8_down = False
         self.capturing_hotkey = False
         self.hotkey_capture_started = False
         self.hotkey_capture_keys: set[HotkeyInput] = set()
@@ -409,7 +548,7 @@ class MacroApp:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self._build_ui()
         self._restore_configuration()
-        self._refresh_monitor_status()
+        self._red_state_changed()
 
         # F8 starts playback while idle and remains an emergency stop while a
         # task is running, even when another program has focus.
@@ -433,10 +572,14 @@ class MacroApp:
         self.screenshot_panel = ScreenshotPanel(screenshot_tab)
         self.red_monitor = RedMonitorPanel(monitor_tab, on_close_trigger=self.stop_all,
                                           on_before_close=self.screenshot_panel.capture_trigger,
-                                          on_state_change=self._refresh_monitor_status)
+                                          on_state_change=self._red_state_changed,
+                                          on_presence_change=self._red_presence_changed,
+                                          on_stop=self._stop_red_playback,
+                                          validate_start=self._validate_red_start, post=self.post)
+        self._build_red_controls(self.red_monitor.macro_frame)
         self.yellow_monitor = YellowStabilityMonitorPanel(yellow_tab, on_close_trigger=self.stop_all,
                                           on_before_close=self.screenshot_panel.capture_trigger,
-                                          on_state_change=self._refresh_monitor_status)
+                                          on_state_change=self._refresh_monitor_status, post=self.post)
 
         ttk.Label(outer, text="空闲时 F8 运行录制；运行中 F8 停止全部任务。", foreground="#555").pack(anchor="w", pady=(0, 3))
 
@@ -461,7 +604,8 @@ class MacroApp:
 
         play_box = ttk.LabelFrame(macro_tab, text="回放", padding=4)
         play_box.pack(fill="x", pady=(4, 0))
-        ttk.Button(play_box, text="选择录制文件…", command=self.open_file).grid(row=0, column=0, padx=(0, 8))
+        self.open_button = ttk.Button(play_box, text="选择录制文件…", command=self.open_file)
+        self.open_button.grid(row=0, column=0, padx=(0, 8))
         self.path_label = ttk.Label(play_box, text="未选择文件", wraplength=360)
         self.path_label.grid(row=0, column=1, columnspan=4, sticky="w")
         ttk.Label(play_box, text="循环方式：").grid(row=1, column=0, sticky="e", pady=(5, 0))
@@ -540,6 +684,161 @@ class MacroApp:
         ttk.Label(status_box, textvariable=self.status, wraplength=570).pack(anchor="w")
         self.progress = ttk.Progressbar(status_box, mode="indeterminate")
         self.progress.pack(fill="x", pady=(4, 0))
+
+    def _build_red_controls(self, frame: ttk.LabelFrame) -> None:
+        self.red_check = ttk.Checkbutton(frame, text="检测到红点时循环播放专属录制", variable=self.red_enabled)
+        self.red_check.pack(anchor="w")
+        ttk.Label(frame, text="暂停常规回放、连点和定时按键。红点消失后播完当前轮再继续原任务。",
+                  foreground="#555", wraplength=440).pack(anchor="w")
+        buttons = ttk.Frame(frame)
+        buttons.pack(anchor="w", pady=3)
+        self.red_record_button = ttk.Button(buttons, text="开始录制", command=lambda: self.toggle_recording(red=True))
+        self.red_save_button = ttk.Button(buttons, text="保存录制…", command=lambda: self.save(red=True))
+        self.red_open_button = ttk.Button(buttons, text="选择录制文件…", command=lambda: self.open_file(red=True))
+        self.red_preview_button = ttk.Button(buttons, text="试播一次", command=self._preview_red)
+        for button in (self.red_record_button, self.red_save_button, self.red_open_button, self.red_preview_button):
+            button.pack(side="left", padx=(0, 4))
+        self.red_path_label = ttk.Label(frame, text="未选择文件", wraplength=440)
+        self.red_path_label.pack(anchor="w")
+        self.red_event_label = ttk.Label(frame, text="尚未录制", wraplength=440)
+        self.red_event_label.pack(anchor="w")
+
+    def _red_state_changed(self) -> None:
+        self._refresh_monitor_status()
+        self._refresh_macro_controls()
+
+    def _refresh_macro_controls(self) -> None:
+        monitoring = self.red_monitor.running
+        busy = self.red_playing or self.recording
+        can_record = not (busy or self.playing)
+        normal_record = can_record and not (monitoring and self.red_enabled.get())
+        self.record_button.configure(state="normal" if normal_record or (self.recording and not self.recording_red)
+                                     else "disabled")
+        self.open_button.configure(state="disabled" if self.recording or self.playing else "normal")
+        self.save_button.configure(state="normal" if self.events and not self.recording else "disabled")
+        for button in (self.play_button, self.combined_run_button):
+            button.configure(state="normal" if self.events and not self.recording else "disabled")
+        self.red_check.configure(state="disabled" if monitoring or busy else "normal")
+        self.red_record_button.configure(state="normal" if self.recording_red or (can_record and not monitoring)
+                                         else "disabled")
+        self.red_open_button.configure(state="disabled" if monitoring or busy else "normal")
+        self.red_save_button.configure(state="normal" if self.red_events and not self.recording else "disabled")
+        previewing = self.red_playing and not monitoring
+        can_preview = self.red_events and not monitoring and not busy
+        self.red_preview_button.configure(text="停止试播" if previewing else "试播一次",
+                                          state="normal" if previewing or can_preview else "disabled")
+
+    def _validate_red_start(self) -> None:
+        if self.red_playing or self.recording_red:
+            raise ValueError("请先停止专属录制或试播。")
+        if self.red_enabled.get():
+            if self.recording:
+                raise ValueError("请先停止常规录制。")
+            if not self.red_events:
+                raise ValueError("请先录制或加载红点专属录制，或取消勾选专属回放。")
+
+    def _preview_red(self) -> None:
+        if self.red_playing:
+            self._stop_red_playback()
+        elif self.red_events and not self.red_monitor.running and not self.recording:
+            self._start_red_playback()
+
+    def _red_presence_changed(self, present: bool) -> None:
+        if not self.red_enabled.get():
+            return
+        self.red_present = present
+        if present and not self.red_playing:
+            self._start_red_playback()
+        elif self.red_playing:
+            self._red_status("红点再次出现，继续循环专属录制。" if present else "红点已消失，正在播完本轮专属录制…")
+
+    def _red_status(self, text: str) -> None:
+        self.red_event_label.configure(text=text)
+        self.status.set(text)
+
+    def _start_red_playback(self) -> None:
+        self.clock.pause()
+        self.red_playing = True
+        self.stop_red.clear()
+        self._refresh_macro_controls()
+        self._red_status("常规任务已暂停，正在循环播放红点专属录制。" if self.red_present else "正在试播红点专属录制…")
+        try:
+            with self.clock.changed:
+                if self.normal_output:
+                    self.normal_output.suspend()
+                self.red_output = MacroOutput()
+                if self.playing or self.clicking:
+                    self.resume_position = self.red_output.mouse.position
+        except Exception as exc:
+            self._red_finished(exc)
+            return
+        threading.Thread(target=self._red_worker, daemon=True).start()
+
+    def _stop_red_playback(self) -> None:
+        self.red_present = False
+        if self.red_playing:
+            with self.clock.changed:
+                self.clock.cancel(self.stop_red)
+                if self.red_output:
+                    self.red_output.release_all()
+
+    def _red_worker(self) -> None:
+        error = None
+        output = self.red_output
+        try:
+            while not self.stop_red.is_set():
+                started = time.perf_counter()
+                if not output.play_round(self.red_events, self.clock, self.stop_red, red=True):
+                    break
+                with self.clock.changed:
+                    output.release_all()
+                    if output.held:
+                        raise RuntimeError("无法释放专属回放中按住的键或鼠标按钮。")
+                if not self.red_present:
+                    break
+                # Bound repeats even for a file containing a single zero-delay event.
+                self.stop_red.wait(max(0.0, 0.01 - (time.perf_counter() - started)))
+                if not self.red_present:
+                    break
+        except Exception as exc:
+            error = exc
+        self.post(lambda: self._red_finished(error))
+
+    def _red_finished(self, error: Exception | None) -> None:
+        # If the dot returned while this callback was queued, keep the same
+        # suspended inputs and cursor snapshot for the next round.
+        if self.red_present and error is None and not self.stop_red.is_set():
+            threading.Thread(target=self._red_worker, daemon=True).start()
+            return
+        resume_play = self.playing and not self.stop_playback.is_set()
+        resume_click = self.clicking and not self.stop_clicking.is_set()
+        with self.clock.changed:
+            try:
+                if error:
+                    self._stop_inputs()
+                else:
+                    if self.resume_position is not None and (resume_play or resume_click):
+                        self.red_output.mouse.position = self.resume_position
+                    if resume_play and self.normal_output:
+                        self.normal_output.restore()
+            except Exception as exc:
+                self._stop_inputs()
+                error = exc
+            finally:
+                self.resume_position = None
+                self.red_output = None
+                self.red_playing = self.red_present = False
+                self.clock.resume()
+        self._refresh_macro_controls()
+        if error:
+            self._red_status(f"专属回放失败，已停止自动操作：{error}")
+            self.red_monitor._log(f"专属回放失败：{error}")
+        else:
+            self.red_event_label.configure(text=f"专属录制共 {len(self.red_events)} 个事件")
+            resumed = resume_play or resume_click or any(slot["running"] and not slot["stop_event"].is_set()
+                                                        for slot in self.auto_key_slots)
+            self.status.set(("专属回放已停止。" if self.stop_red.is_set() else "专属回放完成。")
+                            + ("已恢复常规任务。" if resumed else ""))
 
     def _refresh_monitor_status(self) -> None:
         for panel, indicator, name in ((self.red_monitor, self.red_monitor_indicator, "红点"),
@@ -645,10 +944,10 @@ class MacroApp:
 
     def _capture_hotkey_press(self, key: HotkeyInput) -> None:
         if key == keyboard.Key.f8:
-            self.root.after(0, lambda: self._finish_hotkey_capture(None, "F8 是紧急停止键，请选择其他热键。"))
+            self.post(lambda: self._finish_hotkey_capture(None, "F8 是紧急停止键，请选择其他热键。"))
             return
         if key == mouse.Button.left:
-            self.root.after(0, lambda: self._finish_hotkey_capture(None, "鼠标左键用于执行连点，请选择其他鼠标键。"))
+            self.post(lambda: self._finish_hotkey_capture(None, "鼠标左键用于执行连点，请选择其他鼠标键。"))
             return
         self.hotkey_capture_started = True
         self.hotkey_capture_keys.add(key)
@@ -658,7 +957,7 @@ class MacroApp:
         self.hotkey_pressed.discard(key)
         if self.hotkey_capture_started and not self.hotkey_pressed:
             captured = frozenset(self.hotkey_capture_keys)
-            self.root.after(0, lambda: self._finish_hotkey_capture(captured))
+            self.post(lambda: self._finish_hotkey_capture(captured))
 
     def _finish_hotkey_capture(self, keys: frozenset[HotkeyInput] | None, error: str | None = None) -> None:
         if not self.capturing_hotkey:
@@ -683,23 +982,27 @@ class MacroApp:
         self.count_spin.configure(state="normal" if self.loop_mode.get() == "count" else "disabled")
 
     def _global_key_press(self, key: keyboard.Key | keyboard.KeyCode) -> None:
-        if getattr(self, "capturing_auto_key", None) is not None:
-            canonical = self.hotkey_listener.canonical(key)
-            self.root.after(0, lambda captured=canonical: self._capture_auto_key(captured))
-            return
         if key == keyboard.Key.f8:
+            # Ignore OS key repeats until release, especially after emergency stop.
+            if self.f8_down:
+                return
+            self.f8_down = True
+            if (self.recording or self.playing or self.clicking or self.red_playing
+                    or self.red_monitor.running or self.yellow_monitor.running
+                    or any(slot["running"] for slot in self.auto_key_slots)):
+                self.post(self.stop_all)
+                return
             if self.capturing_hotkey:
                 self._capture_hotkey_press(key)
                 return
-            # F8 runs the currently loaded/captured macro while idle. It is not
-            # tied to starting a recording; while a task is active it retains
-            # its emergency-stop behaviour for every feature.
-            if not (self.recording or self.playing or self.clicking or self.red_monitor.running
-                    or self.yellow_monitor.running
-                    or any(bool(slot["running"]) for slot in getattr(self, "auto_key_slots", []))):
-                self.root.after(0, self.toggle_playback)
-            else:
-                self.root.after(0, self.stop_all)
+            if self.capturing_auto_key is None:
+                self.post(self.toggle_playback)
+                return
+        if self.red_playing or self.recording_red:
+            return
+        if self.capturing_auto_key is not None:
+            canonical = self.hotkey_listener.canonical(key)
+            self.post(lambda captured=canonical: self._capture_auto_key(captured))
             return
         canonical = self.hotkey_listener.canonical(key)
         if self.capturing_hotkey:
@@ -708,11 +1011,14 @@ class MacroApp:
         self.hotkey_pressed.add(canonical)
         if self.hotkey_armed and self.click_hotkey.issubset(self.hotkey_pressed):
             self.hotkey_armed = False
-            self.root.after(0, self.toggle_clicking)
+            self.post(self.toggle_clicking)
 
     def _global_key_release(self, key: keyboard.Key | keyboard.KeyCode) -> None:
+        if key == keyboard.Key.f8:
+            self.f8_down = False
+            return
         canonical = self.hotkey_listener.canonical(key)
-        if self.capturing_hotkey:
+        if self.capturing_hotkey and not (self.red_playing or self.recording_red):
             self._capture_hotkey_release(canonical)
             return
         self.hotkey_pressed.discard(canonical)
@@ -720,7 +1026,9 @@ class MacroApp:
             self.hotkey_armed = True
 
     def _global_mouse_click(self, _x: int, _y: int, button: mouse.Button, pressed: bool) -> None:
-        if self.capturing_hotkey:
+        if pressed and (self.red_playing or self.recording_red):
+            return
+        if self.capturing_hotkey and not (self.red_playing or self.recording_red):
             if pressed:
                 self._capture_hotkey_press(button)
             else:
@@ -730,28 +1038,34 @@ class MacroApp:
             self.hotkey_pressed.add(button)
             if self.hotkey_armed and self.click_hotkey.issubset(self.hotkey_pressed):
                 self.hotkey_armed = False
-                self.root.after(0, self.toggle_clicking)
+                self.post(self.toggle_clicking)
         else:
             self.hotkey_pressed.discard(button)
             if not self.click_hotkey.issubset(self.hotkey_pressed):
                 self.hotkey_armed = True
 
-    def toggle_recording(self) -> None:
+    def toggle_recording(self, red: bool = False) -> None:
         if self.recording:
             self.stop_recording()
             return
-        if self.playing:
+        if self.playing or self.red_playing or (self.red_monitor.running and (red or self.red_enabled.get())):
             return
-        self.events = []
-        self.file_path = None
+        if red:
+            self.red_events = []
+            self.red_file_path = None
+        else:
+            self.events = []
+            self.file_path = None
+        self.recording_red = red
         self.recording = True
+        (self.red_path_label if red else self.path_label).configure(text="未保存")
+        (self.red_event_label if red else self.event_label).configure(text="正在录制…按 F8 停止")
+        (self.red_record_button if red else self.record_button).configure(text="停止录制")
+        self._refresh_macro_controls()
         self.last_event_at = time.perf_counter()
-        self.record_listener = keyboard.Listener(on_press=lambda key: self._capture("press", key), on_release=lambda key: self._capture("release", key))
+        self.record_listener = keyboard.Listener(on_press=lambda key: self._capture("press", key),
+                                                 on_release=lambda key: self._capture("release", key))
         self.record_listener.start()
-        self.record_button.configure(text="停止录制")
-        self.save_button.configure(state="disabled")
-        self.play_button.configure(state="disabled")
-        self.combined_run_button.configure(state="disabled")
         self.mouse_record_listener = mouse.Listener(on_move=self._capture_mouse_move,
                                                     on_click=self._capture_mouse_click)
         self.mouse_record_listener.start()
@@ -759,94 +1073,102 @@ class MacroApp:
         self.progress.start(12)
 
     def _capture(self, action: str, key: keyboard.Key | keyboard.KeyCode) -> None:
-        # F8 belongs to the application itself and must never become part of a macro.
-        if key == keyboard.Key.f8:
-            return
-        # Both listener callbacks can arrive nearly simultaneously.  Serialize the
-        # timestamp and append operation so chords retain their true event order.
-        with self.capture_lock:
-            if not self.recording:
-                return
-            now = time.perf_counter()
-            key_type, value = encode_key(key)
-            self.events.append(KeyEvent(now - self.last_event_at, action, key_type, value))
-            self.last_event_at = now
-            event_count = len(self.events)
-        self.root.after(0, lambda n=event_count: self.event_label.configure(text=f"已记录 {n} 个事件"))
+        if key != keyboard.Key.f8:
+            self._append_event(KeyEvent(0, action, *encode_key(key)))
 
     def _capture_mouse_move(self, x: int, y: int) -> None:
-        self._append_mouse_event("move", x, y)
+        self._append_event(MouseEvent(0, "move", int(x), int(y)))
 
     def _capture_mouse_click(self, x: int, y: int, button: mouse.Button, pressed: bool) -> None:
-        button_name = {
-            mouse.Button.left: "left",
-            mouse.Button.middle: "middle",
-            mouse.Button.right: "right",
-        }.get(button)
-        if button_name is not None:
-            self._append_mouse_event("press" if pressed else "release", x, y, button_name)
+        if button in (mouse.Button.left, mouse.Button.middle, mouse.Button.right):
+            self._append_event(MouseEvent(0, "press" if pressed else "release", int(x), int(y), button.name))
 
-    def _append_mouse_event(self, action: str, x: int, y: int, button: str | None = None) -> None:
+    def _append_event(self, event: MacroEvent) -> None:
+        # Serialize timestamps and appends across both listeners.
         with self.capture_lock:
             if not self.recording:
                 return
             now = time.perf_counter()
-            self.events.append(MouseEvent(now - self.last_event_at, action, int(x), int(y), button))
+            event.delay = now - self.last_event_at
             self.last_event_at = now
-            event_count = len(self.events)
-        self.root.after(0, lambda n=event_count: self.event_label.configure(text=f"已记录 {n} 个事件"))
+            events = self.red_events if self.recording_red else self.events
+            label = self.red_event_label if self.recording_red else self.event_label
+            events.append(event)
+            count = len(events)
+
+        def update_count():
+            if self.recording and (self.red_events if self.recording_red else self.events) is events:
+                label.configure(text=f"已记录 {count} 个事件")
+
+        self.post(update_count)
 
     def stop_recording(self) -> None:
         with self.capture_lock:
             if not self.recording:
                 return
             self.recording = False
+            red = self.recording_red
+            self.recording_red = False
         if self.record_listener:
             self.record_listener.stop()
             self.record_listener = None
         if self.mouse_record_listener:
             self.mouse_record_listener.stop()
             self.mouse_record_listener = None
-        self.record_button.configure(text="开始录制")
-        self.save_button.configure(state="normal" if self.events else "disabled")
-        self.play_button.configure(state="normal" if self.events else "disabled")
-        self.combined_run_button.configure(state="normal" if self.events else "disabled")
+        (self.red_record_button if red else self.record_button).configure(text="开始录制")
+        self._refresh_macro_controls()
         self.progress.stop()
-        self.status.set(f"录制完成，共 {len(self.events)} 个键盘和鼠标事件。请保存录制。")
+        count = len(self.red_events if red else self.events)
+        (self.red_event_label if red else self.event_label).configure(text=f"录制完成，共 {count} 个事件")
+        self.status.set(f"录制完成，共 {count} 个键盘和鼠标事件。请保存录制。")
 
-    def save(self) -> None:
-        if not self.events:
+    def save(self, red: bool = False) -> None:
+        events = self.red_events if red else self.events
+        if not events or self.recording:
             return
-        chosen = filedialog.asksaveasfilename(title="保存键盘鼠标录制", defaultextension=".ksr.json", filetypes=[("键盘鼠标录制", "*.ksr.json"), ("JSON", "*.json")])
+        chosen = filedialog.asksaveasfilename(title="保存红点专属录制" if red else "保存键盘鼠标录制",
+                                              defaultextension=".ksr.json",
+                                              filetypes=[("键盘鼠标录制", "*.ksr.json"), ("JSON", "*.json")])
         if not chosen:
             return
         try:
-            save_events(Path(chosen), self.events)
-            self.file_path = Path(chosen)
-            self.path_label.configure(text=str(self.file_path))
+            path = Path(chosen)
+            save_events(path, events)
+            if red:
+                self.red_file_path = path
+            else:
+                self.file_path = path
+            (self.red_path_label if red else self.path_label).configure(text=str(path))
             self.status.set("录制已保存。")
         except OSError as exc:
             messagebox.showerror("保存失败", str(exc))
 
-    def open_file(self) -> None:
-        chosen = filedialog.askopenfilename(title="选择键盘鼠标录制", filetypes=[("键盘鼠标录制", "*.ksr.json"), ("JSON", "*.json"), ("所有文件", "*.*")])
+    def open_file(self, red: bool = False) -> None:
+        chosen = filedialog.askopenfilename(title="选择红点专属录制" if red else "选择键盘鼠标录制",
+                                            filetypes=[("键盘鼠标录制", "*.ksr.json"), ("JSON", "*.json"),
+                                                       ("所有文件", "*.*")])
         if not chosen:
             return
         try:
-            self.events = load_events(Path(chosen))
-        except (OSError, ValueError, TypeError, json.JSONDecodeError) as exc:
+            self._load_macro(Path(chosen), red)
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
             messagebox.showerror("打开失败", str(exc))
             return
-        self.file_path = Path(chosen)
-        self.path_label.configure(text=str(self.file_path))
-        self.event_label.configure(text=f"已加载 {len(self.events)} 个事件")
-        self.play_button.configure(state="normal" if self.events else "disabled")
-        self.combined_run_button.configure(state="normal" if self.events else "disabled")
+        self._refresh_macro_controls()
         self.status.set("录制文件已加载，可以开始运行。")
+
+    def _load_macro(self, path: Path, red: bool) -> None:
+        events = load_events(path)
+        if red:
+            self.red_file_path, self.red_events = path, events
+        else:
+            self.file_path, self.events = path, events
+        (self.red_path_label if red else self.path_label).configure(text=str(path))
+        (self.red_event_label if red else self.event_label).configure(text=f"已加载 {len(events)} 个事件")
 
     def toggle_playback(self) -> None:
         if self.playing:
-            self.stop_playback.set()
+            self.clock.cancel(self.stop_playback)
             self.status.set("正在停止，请稍候…")
             return
         if not self.events or self.recording:
@@ -860,72 +1182,39 @@ class MacroApp:
         self.stop_playback.clear()
         self.play_button.configure(text="停止运行")
         self.combined_run_button.configure(text="停止全部任务")
-        self.record_button.configure(state="disabled")
+        self._refresh_macro_controls()
         self.progress.start(12)
         threading.Thread(target=self._play_worker, args=(count,), daemon=True).start()
 
     def _play_worker(self, loops: int | None) -> None:
-        key_controller = keyboard.Controller()
-        mouse_controller = mouse.Controller()
         completed = 0
-        error: Exception | None = None
-        pressed: set[keyboard.Key | keyboard.KeyCode] = set()
-        pressed_buttons: set[mouse.Button] = set()
+        error = None
         try:
+            output = MacroOutput()
+            with self.clock.changed:
+                self.normal_output = output
+            next_update = 0.0
             while not self.stop_playback.is_set() and (loops is None or completed < loops):
-                self.root.after(0, lambda n=completed + 1: self.status.set(f"正在运行第 {n} 次…按 F8 可停止。"))
-                # Schedule against one monotonic origin instead of sleeping after
-                # every injection. This prevents OS/controller overhead from
-                # accumulating and keeps close-together chord events aligned.
-                started_at = time.perf_counter()
-                target_offset = 0.0
-                for event in self.events:
-                    target_offset += event.delay
-                    remaining = started_at + target_offset - time.perf_counter()
-                    if remaining > 0 and self.stop_playback.wait(remaining):
-                        break
-                    if isinstance(event, MouseEvent):
-                        mouse_controller.position = (event.x, event.y)
-                        if event.action == "move":
-                            continue
-                        button = mouse.Button[event.button]  # type: ignore[index]
-                        if event.action == "press":
-                            mouse_controller.press(button)
-                            pressed_buttons.add(button)
-                        else:
-                            mouse_controller.release(button)
-                            pressed_buttons.discard(button)
-                    else:
-                        key = decode_key(event)
-                        if event.action == "press":
-                            key_controller.press(key)
-                            pressed.add(key)
-                        else:
-                            key_controller.release(key)
-                            pressed.discard(key)
-                else:
-                    completed += 1
-                    continue
-                break
-        except Exception as exc:  # Errors from the OS-level keyboard backend must reach the UI.
+                # Very short looping macros must not crowd out stop/monitor callbacks.
+                now = time.perf_counter()
+                if now >= next_update and not self.red_playing:
+                    self.post(lambda n=completed + 1: self.status.set(f"正在运行第 {n} 次…按 F8 可停止。"))
+                    next_update = now + 0.1
+                if not output.play_round(self.events, self.clock, self.stop_playback):
+                    break
+                completed += 1
+        except Exception as exc:
             error = exc
         finally:
-            # Stopping halfway through a shortcut must not leave Ctrl/Alt/etc. held down.
-            for key in pressed:
-                try:
-                    key_controller.release(key)
-                except Exception:
-                    pass
-            for button in pressed_buttons:
-                try:
-                    mouse_controller.release(button)
-                except Exception:
-                    pass
-        self.root.after(0, lambda: self._play_finished(completed, error))
+            with self.clock.changed:
+                if self.normal_output:
+                    self.normal_output.release_all()
+                    self.normal_output = None
+        self.post(lambda: self._play_finished(completed, error))
 
     def toggle_clicking(self) -> None:
         if self.clicking:
-            self.stop_clicking.set()
+            self.clock.cancel(self.stop_clicking)
             return
         try:
             rate = parse_click_rate(self.click_rate_var.get())
@@ -943,20 +1232,17 @@ class MacroApp:
     def _click_worker(self, rate: float) -> None:
         controller = mouse.Controller()
         interval = 1.0 / rate
-        next_click = time.perf_counter()
+        next_click = self.clock.now()
         error: Exception | None = None
         try:
-            while not self.stop_clicking.is_set():
-                controller.click(mouse.Button.left)
+            while self.clock.run_at(next_click, self.stop_clicking, lambda: controller.click(mouse.Button.left)):
                 next_click += interval
-                wait = next_click - time.perf_counter()
-                if wait > 0 and self.stop_clicking.wait(wait):
-                    break
-                if wait <= -interval:
-                    next_click = time.perf_counter()
+                now = self.clock.now()
+                if next_click <= now - interval:
+                    next_click = now
         except Exception as exc:
             error = exc
-        self.root.after(0, lambda: self._click_finished(error))
+        self.post(lambda: self._click_finished(error))
 
     def _click_finished(self, error: Exception | None) -> None:
         self.clicking = False
@@ -973,7 +1259,7 @@ class MacroApp:
         button = slot["button"]
         assert isinstance(stop_event, threading.Event) and isinstance(button, ttk.Button)
         if bool(slot["running"]):
-            stop_event.set()
+            self.clock.cancel(stop_event)
             return
         key = slot["key"]
         if key is None:
@@ -1000,17 +1286,21 @@ class MacroApp:
         assert isinstance(stop_event, threading.Event)
         controller = keyboard.Controller()
         error: Exception | None = None
+
+        def tap():
+            controller.press(key)
+            controller.release(key)
+
         try:
-            next_press = time.perf_counter() + interval
-            while not stop_event.wait(max(0.0, next_press - time.perf_counter())):
-                controller.press(key)
-                controller.release(key)
+            next_press = self.clock.now() + interval
+            while self.clock.run_at(next_press, stop_event, tap):
                 next_press += interval
-                if next_press < time.perf_counter():
-                    next_press = time.perf_counter() + interval
+                now = self.clock.now()
+                if next_press < now:
+                    next_press = now + interval
         except Exception as exc:
             error = exc
-        self.root.after(0, lambda: self._auto_key_finished(index, error))
+        self.post(lambda: self._auto_key_finished(index, error))
 
     def _auto_key_finished(self, index: int, error: Exception | None) -> None:
         slot = self.auto_key_slots[index]
@@ -1027,25 +1317,30 @@ class MacroApp:
         self.progress.stop()
         self.play_button.configure(text="开始运行", state="normal")
         self.combined_run_button.configure(text="运行录制并启动监控", state="normal")
-        self.record_button.configure(state="normal")
+        self._refresh_macro_controls()
         if error:
             messagebox.showerror("运行失败", str(error))
             self.status.set("运行失败。")
         else:
             self.status.set(f"运行已停止，完整执行 {completed} 次。")
 
+    def _stop_inputs(self) -> None:
+        # Stop all sources before releasing the clock. This also runs on a
+        # playback error, when the monitor and its timeout must remain active.
+        with self.clock.changed:
+            self._stop_red_playback()
+            self.clock.cancel(self.stop_playback)
+            self.clock.cancel(self.stop_clicking)
+            if self.normal_output:
+                self.normal_output.release_all()
+            for slot in self.auto_key_slots:
+                if slot["running"]:
+                    self.clock.cancel(slot["stop_event"])
+
     def stop_all(self) -> None:
         if self.recording:
             self.stop_recording()
-        if self.playing:
-            self.stop_playback.set()
-        if self.clicking:
-            self.stop_clicking.set()
-        for slot in self.auto_key_slots:
-            if bool(slot["running"]):
-                stop_event = slot["stop_event"]
-                assert isinstance(stop_event, threading.Event)
-                stop_event.set()
+        self._stop_inputs()
         self.red_monitor.stop(silent=True)
         self.yellow_monitor.stop(silent=True)
 
@@ -1054,6 +1349,7 @@ class MacroApp:
                      "click_rate": self.click_rate_var,
                      "run_red_monitor": self.run_red_monitor,
                      "run_yellow_monitor": self.run_yellow_monitor,
+                     "red_enabled": self.red_enabled,
                      "red_sound": self.red_monitor.sound_on_detection}
         variables.update({f"red_{key}": value for key, value in self.red_monitor.settings.items()})
         variables.update({f"yellow_{key}": getattr(self.yellow_monitor, key) for key in
@@ -1072,9 +1368,11 @@ class MacroApp:
             "auto_keys": [encode_config_key(slot["key"]) if slot["key"] is not None else None
                           for slot in self.auto_key_slots],
             "red_region": asdict(self.red_monitor.region) if self.red_monitor.region else None,
+            "red_regions": [asdict(region) for region in self.red_monitor.regions],
             "yellow_region": asdict(self.yellow_monitor.region) if self.yellow_monitor.region else None,
             "screenshot_region": asdict(self.screenshot_panel.region) if self.screenshot_panel.region else None,
             "screenshot_directory": str(self.screenshot_panel.directory),
+            "red_file_path": str(self.red_file_path) if self.red_file_path else None,
             "file_path": str(self.file_path) if self.file_path else None,
             "geometry": self.root.geometry(),
             "tab": self.notebook.index("current"),
@@ -1095,12 +1393,17 @@ class MacroApp:
             if len(auto_keys) != 5 or any(isinstance(key, mouse.Button) or key == keyboard.Key.f8
                                           for key in auto_keys if key is not None):
                 raise ValueError("配置中的定时按键无效")
-            regions = []
-            for name in ("red_region", "yellow_region", "screenshot_region"):
-                region = Region(**data[name]) if data.get(name) else None
-                if region and (region.width <= 0 or region.height <= 0):
-                    raise ValueError("配置中的监控区域无效")
-                regions.append(region)
+            # Older settings store only red_region. Newer ones keep the first
+            # area there too, so reverting to a previous version still works.
+            areas = data.get("red_regions", [data["red_region"]] if data.get("red_region") else [])
+            if not isinstance(areas, list):
+                raise ValueError("配置中的红点监控区域列表无效")
+            regions = [(self.red_monitor, Region(**area)) for area in areas]
+            for panel, name in ((self.yellow_monitor, "yellow_region"), (self.screenshot_panel, "screenshot_region")):
+                if data.get(name):
+                    regions.append((panel, Region(**data[name])))
+            if any(region.width <= 0 or region.height <= 0 for _, region in regions):
+                raise ValueError("配置中的监控区域无效")
             for name, variable in self._configuration_variables().items():
                 if name in data["variables"]:
                     variable.set(data["variables"][name])
@@ -1109,9 +1412,8 @@ class MacroApp:
             for slot, key in zip(self.auto_key_slots, auto_keys):
                 slot["key"] = key
                 slot["key_var"].set(format_hotkey(frozenset({key})) if key is not None else "未设置")
-            for panel, region in zip((self.red_monitor, self.yellow_monitor, self.screenshot_panel), regions):
-                if region:
-                    panel._region_selected(region)
+            for panel, region in regions:
+                panel._region_selected(region)
             if data.get("screenshot_directory"):
                 self.screenshot_panel.set_directory(Path(data["screenshot_directory"]))
             self._mode_changed()
@@ -1119,15 +1421,14 @@ class MacroApp:
                 fit_window_geometry(self.root, data["geometry"])
             self.notebook.select(data.get("tab", 0))
             self.feature_tabs.select(data.get("feature_tab", 0))
-            if data.get("file_path"):
-                self.file_path = Path(data["file_path"])
-                self.path_label.configure(text=str(self.file_path))
+            for field, red in (("file_path", False), ("red_file_path", True)):
+                if not data.get(field):
+                    continue
                 try:
-                    self.events = load_events(self.file_path)
-                    self.event_label.configure(text=f"已加载 {len(self.events)} 个事件")
-                    self.play_button.configure(state="normal" if self.events else "disabled")
-                    self.combined_run_button.configure(state="normal" if self.events else "disabled")
-                except (OSError, ValueError, TypeError, KeyError):
+                    self._load_macro(Path(data[field]), red)
+                except (OSError, ValueError, TypeError, OverflowError):
+                    label = self.red_path_label if red else self.path_label
+                    label.configure(text=f"无法加载，请重新选择：{data[field]}")
                     self.status.set("已恢复配置，但上次的录制文件无法加载，请重新选择。")
         except FileNotFoundError:
             return
@@ -1306,16 +1607,20 @@ class RedMonitorPanel:
     """Red-dot monitor embedded in the application's second tab."""
 
     def __init__(self, parent: ttk.Frame, on_close_trigger=None, on_before_close=None,
-                 on_state_change=None) -> None:
+                 on_state_change=None, on_presence_change=None, on_stop=None, validate_start=None, post=None) -> None:
         self.parent = parent
         self.root = parent.winfo_toplevel()
-        self.region: Region | None = None
+        self.post = post or ui_dispatcher(self.root)
+        self.regions: list[Region] = []
         self.stop_event = threading.Event()
         self.worker: threading.Thread | None = None
         self.running = False
         self.on_close_trigger = on_close_trigger or (lambda: None)
         self.on_before_close = on_before_close
         self.on_state_change = on_state_change or (lambda: None)
+        self.on_presence_change = on_presence_change
+        self.on_stop = on_stop
+        self.validate_start = validate_start
         self.sound_on_detection = tk.BooleanVar(value=True)
         self.settings = {
             # Include dim/anti-aliased edge pixels commonly found in small UI
@@ -1331,12 +1636,31 @@ class RedMonitorPanel:
         self._build_ui()
 
     def _build_ui(self) -> None:
-        ttk.Label(self.parent, text="红点监控", font=("Microsoft YaHei UI", 12, "bold")).grid(row=0, column=0, columnspan=4, sticky="w")
-        ttk.Label(self.parent, text="检测提示音可选；触发关闭时停止全部任务并播放提示音。",
-                  foreground="#555", wraplength=470).grid(row=1, column=0, columnspan=4, sticky="w", pady=(2, 5))
-        ttk.Button(self.parent, text="选择监控区域", command=self.select_region).grid(row=2, column=0, sticky="w")
-        self.region_label = ttk.Label(self.parent, text="尚未选择区域", wraplength=340)
-        self.region_label.grid(row=2, column=1, columnspan=3, sticky="w", padx=8)
+        header = ttk.Frame(self.parent)
+        header.grid(row=0, column=0, columnspan=4, sticky="ew")
+        ttk.Label(header, text="红点监控", font=("Microsoft YaHei UI", 12, "bold")).pack(side="left")
+        self.start_button = ttk.Button(header, text="开始监控", command=self.start)
+        self.start_button.pack(side="left", padx=(12, 4))
+        self.stop_button = ttk.Button(header, text="停止监控", command=self.stop, state="disabled")
+        self.stop_button.pack(side="left")
+        self.status = tk.StringVar(value="可多次添加区域。任一区域出现红点即开始计时，所有区域均无红点时取消倒计时。")
+        ttk.Label(self.parent, textvariable=self.status, foreground="#555", wraplength=470).grid(
+            row=1, column=0, columnspan=4, sticky="w", pady=(2, 5))
+        areas = ttk.Frame(self.parent)
+        areas.grid(row=2, column=0, columnspan=4, sticky="ew", pady=(0, 4))
+        areas.columnconfigure(1, weight=1)
+        ttk.Button(areas, text="添加区域", command=self.select_region).grid(row=0, column=0)
+        self.region_list = ttk.Combobox(areas, state="readonly", width=30)
+        self.region_list.grid(row=0, column=1, sticky="ew", padx=(5, 0))
+        self.region_list.set("尚未选择区域")
+        actions = ttk.Frame(areas)
+        actions.grid(row=1, column=0, columnspan=2, sticky="w", pady=(3, 0))
+        self.region_actions = []
+        for label, command in (("重新框选", self.replace_region), ("删除所选", self.remove_region),
+                               ("清空", self.clear_regions)):
+            button = ttk.Button(actions, text=label, command=command, state="disabled")
+            button.pack(side="left", padx=(0, 5))
+            self.region_actions.append(button)
 
         fields = [
             ("红色阈值 (R ≥)", "red_threshold"), ("红色优势 (R-G/B ≥)", "delta_threshold"),
@@ -1354,34 +1678,74 @@ class RedMonitorPanel:
 
         ttk.Checkbutton(self.parent, text="检测到红点时播放提示音", variable=self.sound_on_detection).grid(
             row=9, column=0, columnspan=4, sticky="w", pady=(4, 0))
-        buttons = ttk.Frame(self.parent)
-        buttons.grid(row=10, column=0, columnspan=4, sticky="w", pady=5)
-        self.start_button = ttk.Button(buttons, text="开始监控", command=self.start)
-        self.start_button.pack(side="left")
-        self.stop_button = ttk.Button(buttons, text="停止监控", command=self.stop, state="disabled")
-        self.stop_button.pack(side="left", padx=8)
-        self.status = tk.StringVar(value="状态：待机")
-        ttk.Label(self.parent, textvariable=self.status, wraplength=470).grid(row=11, column=0, columnspan=4, sticky="w")
+        self.macro_frame = ttk.LabelFrame(self.parent, text="红点专属录制", padding=4)
+        self.macro_frame.grid(row=10, column=0, columnspan=4, sticky="ew", pady=(4, 0))
         log_frame = ttk.LabelFrame(self.parent, text="运行日志", padding=6)
-        log_frame.grid(row=12, column=0, columnspan=4, sticky="nsew", pady=(4, 0))
+        log_frame.grid(row=11, column=0, columnspan=4, sticky="nsew", pady=(4, 0))
         self.log_text = tk.Text(log_frame, width=40, height=4, wrap="word", state="disabled")
         self.log_text.pack(fill="both", expand=True)
         for column in range(4):
             self.parent.columnconfigure(column, weight=1)
-        self.parent.rowconfigure(12, weight=1)
+        self.parent.rowconfigure(11, weight=1)
+
+    @property
+    def region(self) -> Region | None:
+        """Keep the single-region interface used by the shared monitor controls."""
+        return self.regions[0] if self.regions else None
+
+    @region.setter
+    def region(self, region: Region | None) -> None:
+        self.regions = [region] if region else []
 
     def select_region(self) -> None:
         RegionSelector(self.root, self._region_selected)
 
-    def _region_selected(self, region: Region) -> None:
-        self.region = region
-        text = f"({region.left}, {region.top})–({region.right}, {region.bottom})，{region.width}×{region.height}"
-        self.region_label.configure(text=text)
-        self._log(f"已选择监控区域：{text}")
-        getattr(self, "on_state_change", lambda: None)()
+    def replace_region(self) -> None:
+        index = self.region_list.current()
+        if index >= 0:
+            RegionSelector(self.root, lambda region: self._region_selected(region, index))
+
+    def _region_selected(self, region: Region, index: int | None = None) -> None:
+        if region in self.regions:
+            self.region_list.current(self.regions.index(region))
+            self._log("该区域已在监控列表中")
+            return
+        if index is None:
+            index = len(self.regions)
+            self.regions.append(region)
+        else:
+            self.regions[index] = region
+        self._refresh_regions(index)
+
+    def remove_region(self) -> None:
+        index = self.region_list.current()
+        if index >= 0:
+            self.regions.pop(index)
+            self._refresh_regions(index)
+
+    def clear_regions(self) -> None:
+        self.regions.clear()
+        self._refresh_regions(0)
+
+    def _refresh_regions(self, index: int) -> None:
+        count = len(self.regions)
+        self.region_list.configure(values=[
+            f"{i}/{count}  ({r.left}, {r.top})–({r.right}, {r.bottom})  {r.width}×{r.height}"
+            for i, r in enumerate(self.regions, 1)])
+        if count:
+            self.region_list.current(min(index, count - 1))
+        else:
+            self.region_list.set("尚未选择区域")
+        for button in self.region_actions:
+            button.configure(state="normal" if count else "disabled")
+        self._log(f"已设置 {count} 个监控区域" + ("，下次启动监控时生效" if self.running else ""))
+        self.on_state_change()
 
     def _validated_settings(self) -> dict[str, float | int]:
-        values = {key: variable.get() for key, variable in self.settings.items()}
+        try:
+            values = {key: variable.get() for key, variable in self.settings.items()}
+        except OverflowError as exc:
+            raise ValueError("监控参数超出可用范围。") from exc
         byte_fields = ("red_threshold", "green_max", "blue_max", "min_saturation")
         if any(not 0 <= values[key] <= 255 for key in byte_fields):
             raise ValueError("颜色阈值必须在 0 到 255 之间。")
@@ -1391,8 +1755,12 @@ class RedMonitorPanel:
             raise ValueError("红团密度必须在 1% 到 100% 之间。")
         if not 1 <= values["max_secondary_ratio"] <= 100:
             raise ValueError("绿/蓝占红色比例必须在 1% 到 100% 之间。")
-        if values["check_interval"] < 20 or values["close_delay"] < 0:
-            raise ValueError("检测间隔至少为 20 ms，关闭等待时间不能小于 0 秒。")
+        if not 20 <= values["check_interval"] <= threading.TIMEOUT_MAX * 1000:
+            raise ValueError("检测间隔至少为 20 ms，且不能超过系统计时上限。")
+        if not math.isfinite(values["close_delay"]) or values["close_delay"] < 0:
+            raise ValueError("关闭等待时间必须是大于或等于 0 的有限秒数。")
+        if self.validate_start:
+            self.validate_start()
         return values
 
     def start(self) -> bool:
@@ -1411,12 +1779,13 @@ class RedMonitorPanel:
             return False
         self.running = True
         self.active_region = self.region
-        self.stop_event.clear()
+        self.stop_event = threading.Event()
         self.start_button.configure(state="disabled")
         self.stop_button.configure(state="normal")
-        self.status.set("状态：监控中")
-        self._log("开始监控")
-        self.worker = threading.Thread(target=self._monitor, args=(self.region, settings), daemon=True)
+        self.status.set(f"状态：正在监控 {len(self.regions)} 个区域")
+        self._log(f"开始监控 {len(self.regions)} 个区域")
+        self.worker = threading.Thread(target=self._monitor, args=(tuple(self.regions), settings, self.stop_event),
+                                       daemon=True)
         self.worker.start()
         getattr(self, "on_state_change", lambda: None)()
         return True
@@ -1431,45 +1800,62 @@ class RedMonitorPanel:
         self.status.set("状态：已停止")
         if not silent:
             self._log("停止监控")
+        if getattr(self, "on_stop", None):
+            self.on_stop()
         getattr(self, "on_state_change", lambda: None)()
 
-    def _monitor(self, region: Region, settings: dict[str, float | int]) -> None:
+    def _monitor(self, regions: tuple[Region, ...], settings: dict[str, float | int],
+                 stop_event: threading.Event) -> None:
+        # A stopped session can still have callbacks queued on Tk when a new one starts.
+        def post(callback, *args, **kwargs):
+            def dispatch():
+                if self.stop_event is stop_event and not stop_event.is_set():
+                    callback(*args, **kwargs)
+            self.post(dispatch)
+
         detected_at: float | None = None
-        action_done = False
+        last_hit = None
         presence = RedPresenceFilter()
         try:
-            while not self.stop_event.is_set():
-                image = ImageGrab.grab(bbox=(region.left, region.top, region.right, region.bottom))
-                red_count = count_red_blob_pixels(
-                    image, *(int(settings[key]) for key in ("red_threshold", "delta_threshold", "green_max",
-                           "blue_max", "min_saturation", "min_blob_pixels", "min_blob_density",
-                           "max_secondary_ratio")))
+            thresholds = tuple(int(settings[key]) for key in (
+                "red_threshold", "delta_threshold", "green_max", "blue_max", "min_saturation",
+                "min_blob_pixels", "min_blob_density", "max_secondary_ratio"))
+            while not stop_event.is_set():
+                # Each area must pass on its own. Debounce their union so a dot
+                # moving between areas never restarts the action or countdown.
+                hit = False
+                for region in regions:
+                    if stop_event.is_set():
+                        return
+                    image = ImageGrab.grab(bbox=(region.left, region.top, region.right, region.bottom))
+                    red_count = count_red_blob_pixels(image, *thresholds)
+                    if red_count >= settings["min_red_pixels"]:
+                        hit = True
+                        last_hit = region
+                        break
                 now = time.monotonic()
-                has_red, changed = presence.update(red_count >= int(settings["min_red_pixels"]))
+                has_red, changed = presence.update(hit)
                 if has_red and changed:
                     detected_at = now
-                    action_done = False
-                    self.root.after(0, lambda count=red_count: self._first_detected(count))
+                    post(self._first_detected, red_count, settings["close_delay"] > 0)
                 elif not has_red and changed:
                     detected_at = None
-                    action_done = False
-                    self.root.after(0, self._red_disappeared)
-                if has_red and detected_at is not None and not action_done:
+                    post(self._red_disappeared)
+                if has_red and detected_at is not None:
                     remaining = float(settings["close_delay"]) - (now - detected_at)
                     if remaining <= 0:
-                        action_done = True
-                        self.root.after(0, self._close_foreground_window)
+                        post(self._close_foreground_window, trigger_region=last_hit)
                         return
-                    else:
-                        self.root.after(0, lambda seconds=remaining: self.status.set(
-                            f"状态：检测到红点，若持续存在将在 {seconds:.1f} 秒后关闭当前窗口"))
-                self.stop_event.wait(int(settings["check_interval"]) / 1000)
+                    post(self.status.set, f"状态：检测到红点，若持续存在将在 {remaining:.1f} 秒后关闭当前窗口")
+                stop_event.wait(int(settings["check_interval"]) / 1000)
         except Exception as exc:
-            self.root.after(0, lambda error=exc: self._monitor_failed(error))
+            post(self._monitor_failed, exc)
 
-    def _first_detected(self, count: int) -> None:
+    def _first_detected(self, count: int, start_macro: bool = True) -> None:
         if not self.running or self.stop_event.is_set():
             return
+        if start_macro and getattr(self, "on_presence_change", None):
+            self.on_presence_change(True)
         if self.sound_on_detection.get():
             play_notification_sound(self.root)
             self._log(f"检测到红点（{count} 像素），已播放提示音并开始倒计时")
@@ -1477,11 +1863,13 @@ class RedMonitorPanel:
             self._log(f"检测到红点（{count} 像素），已开始倒计时")
 
     def _red_disappeared(self) -> None:
+        if self.on_presence_change:
+            self.on_presence_change(False)
         self.status.set("状态：红点已消失，继续监控")
         self._log("红点在倒计时结束前消失，已取消关闭窗口")
 
     def _close_foreground_window(self, screenshot_path: Path | None = None,
-                                 screenshot_error: Exception | None = None) -> None:
+                                 screenshot_error: Exception | None = None, *, trigger_region: Region | None = None) -> None:
         if not self.running or self.stop_event.is_set():
             return
         # Keep the target fixed while stopping tasks and saving the evidence.
@@ -1500,7 +1888,8 @@ class RedMonitorPanel:
         capture = getattr(self, "on_before_close", None)
         if capture is not None and screenshot_path is None and screenshot_error is None:
             try:
-                screenshot_path = capture("red_dot_detection", getattr(self, "active_region", None) or self.region)
+                screenshot_path = capture("red_dot_detection", trigger_region or getattr(self, "active_region", None)
+                                          or self.region)
             except Exception as exc:
                 screenshot_error = exc
         play_notification_sound(self.root)
@@ -1534,9 +1923,10 @@ class YellowStabilityMonitorPanel:
     """Close the foreground window when a selected progress display stalls."""
 
     def __init__(self, parent: ttk.Frame, on_close_trigger=None, on_before_close=None,
-                 on_state_change=None) -> None:
+                 on_state_change=None, post=None) -> None:
         self.parent = parent
         self.root = parent.winfo_toplevel()
+        self.post = post or ui_dispatcher(self.root)
         self.region: Region | None = None
         self.running = False
         self.stop_event = threading.Event()
@@ -1643,26 +2033,26 @@ class YellowStabilityMonitorPanel:
                 unchanged = previous is not None and signature_difference(previous, signature) <= tolerance / 100
                 if yellow_count < min_yellow:
                     if tracking and close_on_disappearance:
-                        self.root.after(0, lambda: self._close_foreground_window(disappeared=True))
+                        self.post(lambda: self._close_foreground_window(disappeared=True))
                         return
                     unchanged_since = None
-                    self.root.after(0, lambda: self.status.set("状态：区域内未检测到足够的黄色进度条"))
+                    self.post(lambda: self.status.set("状态：区域内未检测到足够的黄色进度条"))
                 elif not unchanged:
                     unchanged_since = now
-                    self.root.after(0, lambda: self.status.set("状态：检测到进度或数字变化，重新计时"))
+                    self.post(lambda: self.status.set("状态：检测到进度或数字变化，重新计时"))
                 elif unchanged_since is not None:
                     elapsed = now - unchanged_since
                     if elapsed >= stall_seconds:
-                        self.root.after(0, self._close_foreground_window)
+                        self.post(self._close_foreground_window)
                         return
                     remaining = stall_seconds - elapsed
-                    self.root.after(0, lambda seconds=remaining: self.status.set(
+                    self.post(lambda seconds=remaining: self.status.set(
                         f"状态：画面未变化，{seconds:.1f} 秒后关闭当前窗口"))
                 previous = signature
                 tracking = tracking or yellow_count >= min_yellow
                 self.stop_event.wait(interval / 1000)
         except Exception as exc:
-            self.root.after(0, lambda error=exc: self._failed(error))
+            self.post(lambda error=exc: self._failed(error))
 
     def _close_foreground_window(self, disappeared: bool = False) -> None:
         if not self.running or self.stop_event.is_set():
