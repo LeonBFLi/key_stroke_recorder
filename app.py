@@ -35,6 +35,7 @@ MAX_AUTO_KEY_INTERVAL = 86400.0
 RED_DETECT_CONFIRMATIONS = 2
 RED_MISSING_CONFIRMATIONS = 5
 RED_RECORD_TAIL_MS = 2000
+RED_SCREENSHOT_INTERVAL = 8
 HotkeyInput = keyboard.Key | keyboard.KeyCode | mouse.Button
 
 
@@ -577,6 +578,7 @@ class MacroApp:
         self.screenshot_panel = ScreenshotPanel(screenshot_tab)
         self.red_monitor = RedMonitorPanel(monitor_tab, on_close_trigger=self.stop_all,
                                           on_before_close=self.screenshot_panel.capture_trigger,
+                                          on_periodic_capture=self.screenshot_panel.capture_trigger,
                                           on_state_change=self._red_state_changed,
                                           on_presence_change=self._red_presence_changed,
                                           on_stop=self._stop_red_playback,
@@ -1594,7 +1596,8 @@ class ScreenshotPanel:
         self.region: Region | None = None
         self.directory = program_directory() / "screenshots"
         ttk.Label(parent, text="屏幕截图", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w")
-        ttk.Label(parent, text="监控触发关闭前自动保存截图；未框选时使用对应监控区域。",
+        ttk.Label(parent, text=f"红点持续存在时每 {RED_SCREENSHOT_INTERVAL} 秒截图一次。监控触发关闭前也会截图。"
+                               "未框选时使用对应监控区域。",
                   foreground="#555", wraplength=470).pack(anchor="w", pady=(2, 6))
         buttons = ttk.Frame(parent)
         buttons.pack(fill="x")
@@ -1659,7 +1662,8 @@ class RedMonitorPanel:
     """Red-dot monitor embedded in the application's second tab."""
 
     def __init__(self, parent: ttk.Frame, on_close_trigger=None, on_before_close=None,
-                 on_state_change=None, on_presence_change=None, on_stop=None, validate_start=None, post=None) -> None:
+                 on_state_change=None, on_presence_change=None, on_stop=None, validate_start=None, post=None,
+                 on_periodic_capture=None) -> None:
         self.parent = parent
         self.root = parent.winfo_toplevel()
         self.post = post or ui_dispatcher(self.root)
@@ -1671,6 +1675,7 @@ class RedMonitorPanel:
         self.on_before_close = on_before_close
         self.on_state_change = on_state_change or (lambda: None)
         self.on_presence_change = on_presence_change
+        self.on_periodic_capture = on_periodic_capture
         self.on_stop = on_stop
         self.validate_start = validate_start
         self.sound_on_detection = tk.BooleanVar(value=True)
@@ -1865,6 +1870,7 @@ class RedMonitorPanel:
             self.post(dispatch)
 
         detected_at: float | None = None
+        next_capture_at: float | None = None
         last_hit = None
         presence = RedPresenceFilter()
         # One history per monitoring session. Count debounced rising edges,
@@ -1889,9 +1895,11 @@ class RedMonitorPanel:
                         last_hit = region
                         break
                 now = time.monotonic()
+                wait = int(settings["check_interval"]) / 1000
                 has_red, changed = presence.update(hit)
                 if has_red and changed:
                     detected_at = now
+                    next_capture_at = now + RED_SCREENSHOT_INTERVAL
                     if limit and settings["close_delay"] > 0:
                         while triggers and now - triggers[0] > minutes * 60:
                             triggers.popleft()
@@ -1904,6 +1912,7 @@ class RedMonitorPanel:
                     post(self._first_detected, red_count, settings["close_delay"] > 0)
                 elif not has_red and changed:
                     detected_at = None
+                    next_capture_at = None
                     post(self._red_disappeared)
                 if has_red and detected_at is not None:
                     remaining = float(settings["close_delay"]) - (now - detected_at)
@@ -1911,9 +1920,33 @@ class RedMonitorPanel:
                         post(self._close_foreground_window, trigger_region=last_hit)
                         return
                     post(self.status.set, f"状态：检测到红点，若持续存在将在 {remaining:.1f} 秒后关闭当前窗口")
-                stop_event.wait(int(settings["check_interval"]) / 1000)
+                    # A screenshot can fall between scans. Keep the original
+                    # sampling cadence and let a simultaneous close take priority.
+                    if self.on_periodic_capture and next_capture_at is not None:
+                        scan_at = now + wait
+                        until = min(scan_at, detected_at + settings["close_delay"])
+                        while next_capture_at < until:
+                            if next_capture_at > now:
+                                if stop_event.wait(next_capture_at - now):
+                                    return
+                                now = time.monotonic()
+                                if now >= until:
+                                    break
+                            post(self._capture_periodic, last_hit)
+                            elapsed_intervals = int((now - detected_at) // RED_SCREENSHOT_INTERVAL)
+                            next_capture_at = detected_at + (elapsed_intervals + 1) * RED_SCREENSHOT_INTERVAL
+                        wait = max(0.0, scan_at - now)
+                stop_event.wait(wait)
         except Exception as exc:
             post(self._monitor_failed, exc)
+
+    def _capture_periodic(self, region: Region) -> None:
+        try:
+            path = self.on_periodic_capture("red_dot_periodic", region)
+        except Exception as exc:
+            self._log(f"红点定时截图保存失败：{exc}")
+        else:
+            self._log(f"已保存红点定时截图：{path}")
 
     def _first_detected(self, count: int, start_macro: bool = True) -> None:
         if not self.running or self.stop_event.is_set():
@@ -1932,8 +1965,7 @@ class RedMonitorPanel:
         self.status.set("状态：红点已消失，继续监控")
         self._log("红点在倒计时结束前消失，已取消关闭窗口")
 
-    def _close_foreground_window(self, screenshot_path: Path | None = None,
-                                 screenshot_error: Exception | None = None, *, trigger_region: Region | None = None,
+    def _close_foreground_window(self, *, trigger_region: Region | None = None,
                                  reason: str = "红点持续存在") -> None:
         if not self.running or self.stop_event.is_set():
             return
@@ -1951,17 +1983,15 @@ class RedMonitorPanel:
         self.on_close_trigger()
         self.stop(silent=True)
         capture = getattr(self, "on_before_close", None)
-        if capture is not None and screenshot_path is None and screenshot_error is None:
+        if capture is not None:
             try:
                 screenshot_path = capture("red_dot_detection", trigger_region or getattr(self, "active_region", None)
                                           or self.region)
             except Exception as exc:
-                screenshot_error = exc
+                self._log(f"关闭前截图保存失败：{exc}")
+            else:
+                self._log(f"已保存关闭前截图：{screenshot_path}")
         play_notification_sound(self.root)
-        if screenshot_path is not None:
-            self._log(f"已停止全部监控和自动操作，并保存红点区域截图：{screenshot_path}")
-        elif screenshot_error is not None:
-            self._log(f"已停止全部监控和自动操作，但保存红点区域截图失败：{screenshot_error}")
         try:
             if close_error is not None:
                 raise close_error
