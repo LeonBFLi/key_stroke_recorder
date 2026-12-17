@@ -1,12 +1,14 @@
 import tempfile
+import threading
 import unittest
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from unittest.mock import Mock, patch
 
 from PIL import Image
 
-from app import Region, ScreenshotPanel, save_monitor_screenshot
+from app import RedMonitorPanel, Region, ScreenshotPanel, YellowStabilityMonitorPanel, save_monitor_screenshot
 
 
 class ScreenshotTests(unittest.TestCase):
@@ -45,6 +47,49 @@ class ScreenshotTests(unittest.TestCase):
                 path = panel.capture_trigger("yellow_disappeared", monitor)
                 grab.assert_called_once_with(bbox=(2, 3, 20, 30))
                 self.assertTrue(path.is_file())
+
+    def test_all_automatic_closes_write_selected_area_png_before_close(self):
+        custom = Region(10, 20, 43, 37)
+        image = Image.new("RGB", (custom.width, custom.height), "navy")
+        image.putpixel((0, 0), (255, 200, 100))
+        for monitor_class, options in (
+                (RedMonitorPanel, {}),
+                (RedMonitorPanel, {"reason": "红点专属回放在 6 分钟内触发 3 次"}),
+                (YellowStabilityMonitorPanel, {}),
+                (YellowStabilityMonitorPanel, {"disappeared": True})):
+            with self.subTest(monitor=monitor_class.__name__, options=options), tempfile.TemporaryDirectory() as folder:
+                screenshots = self.make_panel(Path(folder) / "captures")
+                screenshots._region_selected(custom)
+                monitor = monitor_class.__new__(monitor_class)
+                monitor.root = Mock()
+                monitor.running = True
+                monitor.stop_event = threading.Event()
+                monitor.start_button, monitor.stop_button = Mock(), Mock()
+                monitor.status, monitor._log = Mock(), Mock()
+                monitor.region = Region(100, 100, 200, 200)
+                monitor.on_close_trigger = Mock()
+                monitor.on_before_close = screenshots.capture_trigger
+
+                # Take a snapshot now so a later write cannot make the test pass.
+                at_close = []
+
+                def close(*_args):
+                    at_close.extend(path.read_bytes() for path in screenshots.directory.glob("*.png"))
+
+                user32 = Mock()
+                user32.GetForegroundWindow.return_value = 123
+                user32.PostMessageW.side_effect = close
+                with patch("ctypes.windll", Mock(user32=user32), create=True), \
+                        patch("app.ImageGrab.grab", return_value=image) as grab, \
+                        patch("app.play_notification_sound"):
+                    monitor._close_foreground_window(**options)
+                grab.assert_called_once_with(bbox=(10, 20, 43, 37))
+                user32.PostMessageW.assert_called_once_with(123, 0x0010, 0, 0)
+                self.assertEqual(len(at_close), 1)
+                with Image.open(BytesIO(at_close[0])) as saved:
+                    self.assertEqual(saved.format, "PNG")
+                    self.assertEqual(saved.size, image.size)
+                    self.assertEqual(saved.tobytes(), image.tobytes())
 
     def test_manual_capture_requires_selected_area(self):
         panel = self.make_panel("unused")
